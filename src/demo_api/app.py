@@ -35,6 +35,7 @@ class NewActivity(BaseModel):
 class NewSession(BaseModel):
     person_id: int
     activity_id: int
+    copying_id: int | None = None  # who they are deliberately copying, if anyone
 
 
 class ClipReview(BaseModel):
@@ -154,8 +155,10 @@ def create_app(data_dir: Path = config.DATA_DIR) -> FastAPI:
 
     @app.post("/sessions", status_code=201)
     def add_session(body: NewSession):
+        if body.copying_id == body.person_id:
+            raise HTTPException(422, "Choose someone else to copy")
         try:
-            return store.add_session(body.person_id, body.activity_id)
+            return store.add_session(body.person_id, body.activity_id, body.copying_id)
         except sqlite3.IntegrityError as error:
             raise HTTPException(404, "Person or activity not found") from error
 

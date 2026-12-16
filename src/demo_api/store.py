@@ -34,6 +34,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     person_id INTEGER NOT NULL REFERENCES people (id) ON DELETE CASCADE,
     activity_id INTEGER NOT NULL REFERENCES activities (id),
+    -- Set when they are deliberately copying someone. Used for testing, never for training.
+    copying_id INTEGER REFERENCES people (id) ON DELETE CASCADE,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
 CREATE TABLE IF NOT EXISTS clips (
@@ -52,10 +54,12 @@ CREATE INDEX IF NOT EXISTS sessions_person ON sessions (person_id);
 
 CLIP_QUERY = """
 SELECT clips.*, sessions.person_id, sessions.activity_id,
-       people.name AS person, activities.name AS activity, activities.kind
+       sessions.copying_id, people.name AS person, copied.name AS copying,
+       activities.name AS activity, activities.kind
 FROM clips
 JOIN sessions ON sessions.id = clips.session_id
 JOIN people ON people.id = sessions.person_id
+LEFT JOIN people AS copied ON copied.id = sessions.copying_id
 JOIN activities ON activities.id = sessions.activity_id
 """
 
@@ -68,6 +72,12 @@ class Store:
         data_dir.chmod(0o700)
         with self.connect() as db:
             db.executescript(SCHEMA)
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(sessions)")}
+            if "copying_id" not in columns:  # created before copying could be recorded
+                db.execute(
+                    "ALTER TABLE sessions ADD COLUMN copying_id INTEGER"
+                    " REFERENCES people (id) ON DELETE CASCADE"
+                )
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
@@ -98,10 +108,13 @@ class Store:
             return {**row.fetchone(), "has_face": False}
 
     def delete_person(self, person_id: int) -> bool:
+        # Clips of others copying them go too: they are recordings of this person's style.
+        copies = [clip for clip in self.clips() if clip["copying_id"] == person_id]
         # Row first: a clip being processed right now sees it is gone and cleans up after itself.
         with self.connect() as db:
             found = db.execute("DELETE FROM people WHERE id = ?", (person_id,)).rowcount > 0
-        _remove(self.clips_dir / str(person_id))
+        for folder in [self.clips_dir / str(person_id), *map(self.folder, copies)]:
+            _remove(folder)
         return found
 
     # Faces
@@ -153,11 +166,12 @@ class Store:
 
     # Sessions
 
-    def add_session(self, person_id: int, activity_id: int) -> dict:
+    def add_session(self, person_id: int, activity_id: int, copying_id: int | None = None) -> dict:
         with self.connect() as db:
             row = db.execute(
-                "INSERT INTO sessions (person_id, activity_id) VALUES (?, ?) RETURNING *",
-                (person_id, activity_id),
+                "INSERT INTO sessions (person_id, activity_id, copying_id)"
+                " VALUES (?, ?, ?) RETURNING *",
+                (person_id, activity_id, copying_id),
             )
             return dict(row.fetchone())
 
@@ -218,8 +232,8 @@ class Store:
     def folder(self, clip: dict) -> Path:
         return self.clips_dir / str(clip["person_id"]) / str(clip["id"])
 
-    def training_clips(self) -> list[dict]:
-        """Everything the model should learn from."""
+    def accepted_clips(self) -> list[dict]:
+        """Every accepted clip. Those with a copying_id are for testing, not training."""
         with self.connect() as db:
             rows = db.execute(
                 f"{CLIP_QUERY} WHERE status = 'ready' AND accepted = 1 ORDER BY clips.id"
@@ -236,7 +250,7 @@ class Store:
                 SELECT person_id, activity_id, COUNT(*) AS clips,
                        COUNT(DISTINCT session_id) AS sessions
                 FROM clips JOIN sessions ON sessions.id = clips.session_id
-                WHERE status = 'ready' AND accepted = 1
+                WHERE status = 'ready' AND accepted = 1 AND copying_id IS NULL
                 GROUP BY person_id, activity_id
                 """
             )
