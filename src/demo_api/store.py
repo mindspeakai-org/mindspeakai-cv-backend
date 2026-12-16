@@ -182,6 +182,14 @@ class Store:
     def folder(self, clip: dict) -> Path:
         return self.clips_dir / str(clip["person_id"]) / str(clip["id"])
 
+    def training_clips(self) -> list[dict]:
+        """Everything the model should learn from."""
+        with self.connect() as db:
+            rows = db.execute(
+                f"{CLIP_QUERY} WHERE status = 'ready' AND accepted = 1 ORDER BY clips.id"
+            )
+            return [_clip(row) for row in rows]
+
     # Overview
 
     def summary(self) -> list[dict]:

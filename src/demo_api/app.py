@@ -14,6 +14,7 @@ from pydantic import BaseModel, StringConstraints
 from . import config
 from .processing import Processor
 from .store import Store
+from .training import Trainer
 
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60)]
 
@@ -40,6 +41,7 @@ class ClipReview(BaseModel):
 def create_app(data_dir: Path = config.DATA_DIR) -> FastAPI:
     store = Store(data_dir)
     processor = Processor(store)
+    trainer = Trainer(store, processor, data_dir / "model")
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -89,7 +91,7 @@ def create_app(data_dir: Path = config.DATA_DIR) -> FastAPI:
 
     @app.delete("/people/{person_id}", status_code=204)
     def delete_person(person_id: int):
-        if not store.delete_person(person_id):
+        if not trainer.delete_person(person_id):
             raise HTTPException(404, "Person not found")
 
     @app.get("/activities")
@@ -180,10 +182,20 @@ def create_app(data_dir: Path = config.DATA_DIR) -> FastAPI:
     def summary():
         return store.summary()
 
+    @app.get("/model")
+    def model_status():
+        return trainer.status()
+
+    @app.post("/model/train", status_code=202)
+    def train_model():
+        if not trainer.start():
+            raise HTTPException(409, "Training is already running")
+        return trainer.status()
+
     return app
 
 
-def _frames(points: np.ndarray) -> list:
-    missing = np.isnan(points).any(axis=(1, 2))
-    rounded = np.round(points.astype(float), 4)
+def _frames(values: np.ndarray) -> list:
+    missing = np.isnan(values).any(axis=(1, 2))
+    rounded = np.round(values.astype(float), 4)
     return [None if gone else frame.tolist() for gone, frame in zip(missing, rounded, strict=True)]
