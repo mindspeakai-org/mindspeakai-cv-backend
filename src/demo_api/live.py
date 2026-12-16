@@ -15,6 +15,8 @@ from cvpipeline.extract import Detector, Frame
 from cvpipeline.faces import FaceReader
 from cvpipeline.identity import STRANGER, IdentityTracker
 from cvpipeline.live import LiveRecognizer, LiveState
+from cvpipeline.mimic import COPYING
+from cvpipeline.style import differences
 from fastapi import WebSocket, WebSocketDisconnect
 
 from .store import Store
@@ -101,8 +103,29 @@ class LiveSession:
             "person": _who(None if person == STRANGER else person, names),
             "stranger": person == STRANGER,
             "style": _style(state, names),
+            "manner": self._manner(models, state, person, names),
             "landmarks": _landmarks(frame, width, height),
         }
+
+    def _manner(
+        self, models: Models, state: LiveState, person: int | str | None, names: dict[str, str]
+    ) -> dict | None:
+        """Whether a recognised person is moving as usual or copying someone, and what changed."""
+        if person is None or person == STRANGER or state.activity is None:
+            return None
+        verdict = self.recognizer.verdict(str(person))
+        if verdict is None:
+            return None
+        changes = []
+        usual = models.style.traits[state.activity]
+        now = self.recognizer.traits()
+        if verdict.kind == COPYING and now:
+            own = usual[str(person)]
+            changes = [
+                {"trait": name, "now": getattr(now, name), "usual": getattr(own, name)}
+                for name in differences(now, own, usual[verdict.target])
+            ]
+        return {"kind": verdict.kind, "target": _who(verdict.target, names), "changes": changes}
 
 
 def _style(state: LiveState, names: dict[str, str]) -> dict | None:

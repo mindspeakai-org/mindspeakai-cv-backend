@@ -1,3 +1,4 @@
+import sqlite3
 import struct
 import sys
 import threading
@@ -21,14 +22,14 @@ from movement import person  # noqa: E402
 QUALITY = {"ok": True, "problems": []}
 
 
-def record(store, person_id, activity_id, move, count=6, **style):
+def record(store, person_id, activity_id, move, count=6, copying=None, **style):
     """Add processed clips over two sessions, as if they had been uploaded."""
     for s in range(2):
-        session = store.add_session(person_id, activity_id)
+        session = store.add_session(person_id, activity_id, copying)
         for i in range(count // 2):
             clip = store.add_clip(session["id"])
             store.folder(clip).mkdir(parents=True)
-            seed = person_id * 1000 + activity_id * 100 + s * 10 + i
+            seed = (copying or 0) * 7000 + person_id * 1000 + activity_id * 100 + s * 10 + i
             person(move, seed=seed, **style).save(store.folder(clip) / "landmarks.npz")
             store.finish_clip(clip["id"], QUALITY)
 
@@ -154,3 +155,57 @@ def test_styles_need_two_people(recorded, tmp_path):
 
         client.delete(f"/people/{alex}")
         assert client.get("/model").json()["styles"] is None
+
+
+def test_copies_are_tested_but_not_trained_on(recorded, tmp_path):
+    store, sam, alex, combing = (recorded[k] for k in ("store", "sam", "alex", "combing"))
+    alexs_way = {"speed": 1.7, "slant": 0.2}
+    record(store, alex, combing, "comb", **alexs_way)
+    with TestClient(create_app(tmp_path)) as client:
+        before = train(client)
+        assert before["styles"]["reports"]["Combing"]["copies"] == 0
+
+        record(store, sam, combing, "comb", copying=alex, **alexs_way)
+        assert client.get("/model").json()["out_of_date"]
+        assert {row["clips"] for row in client.get("/summary").json()} == {6}  # copies don't count
+        after = train(client)
+        report = after["styles"]["reports"]["Combing"]
+        assert report["copies"] == 6 and report["copies_caught"] >= 5 and report["accused"] == 0
+        assert report["clips"] == 12 and after["report"] == before["report"]
+
+
+def test_deleting_someone_deletes_copies_of_them(recorded, tmp_path):
+    store, sam, alex = recorded["store"], recorded["sam"], recorded["alex"]
+    record(store, sam, recorded["combing"], "comb", count=2, copying=alex)
+    with TestClient(create_app(tmp_path)) as client:
+        copies = [clip for clip in client.get("/clips").json() if clip["copying"] == "Alex"]
+        assert len(copies) == 2
+        client.delete(f"/people/{alex}")
+        assert not any(store.folder(clip).exists() for clip in copies)
+        assert len(client.get("/clips").json()) == 12  # Sam's own clips stay
+
+
+def test_copying_yourself_makes_no_sense(recorded, tmp_path):
+    body = {"person_id": recorded["sam"], "activity_id": recorded["combing"]}
+    with TestClient(create_app(tmp_path)) as client:
+        assert (
+            client.post("/sessions", json={**body, "copying_id": recorded["sam"]}).status_code
+            == 422
+        )
+        assert client.post("/sessions", json={**body, "copying_id": 99}).status_code == 404
+        assert (
+            client.post("/sessions", json={**body, "copying_id": recorded["alex"]}).status_code
+            == 201
+        )
+
+
+def test_older_databases_are_upgraded(tmp_path):
+    with sqlite3.connect(tmp_path / "demo.sqlite3") as db:
+        db.execute(
+            "CREATE TABLE sessions (id INTEGER PRIMARY KEY, person_id INTEGER NOT NULL,"
+            " activity_id INTEGER NOT NULL, created_at TEXT)"
+        )
+    store = Store(tmp_path)
+    Store(tmp_path)  # upgrading twice is harmless
+    with store.connect() as db:
+        assert "copying_id" in {row["name"] for row in db.execute("PRAGMA table_info(sessions)")}
