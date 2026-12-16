@@ -264,8 +264,15 @@ def create_app(data_dir: Path = config.DATA_DIR, hosted: bool = False) -> FastAP
             raise HTTPException(404, "Session not found")
         if not video.size:
             raise HTTPException(422, "The recording is empty")
-        if video.size > config.MAX_UPLOAD_BYTES:
+        largest = (
+            config.MAX_UPLOAD_BYTES if viewer.is_owner else config.MAX_CONTRIBUTOR_UPLOAD_BYTES
+        )
+        if video.size > largest:
             raise HTTPException(413, "The recording is too large")
+        if hosted and shutil.disk_usage(data_dir).free < config.MIN_FREE_BYTES:
+            raise HTTPException(507, "The server is full. Tell the organiser")
+        if not viewer.is_owner and store.count_clips(viewer.person_id) >= config.MAX_CLIPS_EACH:
+            raise HTTPException(429, f"You can keep up to {config.MAX_CLIPS_EACH} clips")
 
         clip = store.add_clip(session_id)
         try:

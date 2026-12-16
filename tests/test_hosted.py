@@ -37,6 +37,7 @@ FOR_CONTRIBUTORS = {
 @pytest.fixture
 def app(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "ORIGINS", [DASHBOARD])
+    monkeypatch.setattr(config, "MIN_FREE_BYTES", 0)
     return create_app(tmp_path, hosted=True)
 
 
@@ -217,6 +218,19 @@ def test_secrets_are_not_stored(owner, store, tmp_path):
     token = new_link(store, "join")
     data = (tmp_path / "demo.sqlite3").read_bytes()
     assert token.encode() not in data and owner.cookies[COOKIE].encode() not in data
+
+
+def test_contributor_limits(owner, join, video, monkeypatch):
+    activity = owner.post("/activities", json={"name": "Combing"}).json()["id"]
+    sam, sam_id = join("Sam")
+    session, _ = record(sam, sam_id, activity, video)
+    url, files = f"/sessions/{session['id']}/clips", {"video": ("a", video)}
+    monkeypatch.setattr(config, "MAX_CLIPS_EACH", 1)
+    assert sam.post(url, files=files).status_code == 429
+    monkeypatch.setattr(config, "MAX_CONTRIBUTOR_UPLOAD_BYTES", 10)
+    assert sam.post(url, files=files).status_code == 413
+    monkeypatch.setattr(config, "MIN_FREE_BYTES", 2**60)
+    assert owner.post(url, files=files).status_code == 507
 
 
 def test_only_the_dashboard_may_call(browser, owner):
