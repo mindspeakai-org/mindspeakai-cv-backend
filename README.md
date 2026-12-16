@@ -1,18 +1,63 @@
-# backend
+# Backend
 
-API and storage for recording activity clips. Runs the sibling `pipeline` package on each upload.
+The API and storage for a project that learns **what** people are doing and **how each person does
+it**, such as the way they comb their hair, and then recognises it live from a camera. It can even
+notice when one person imitates another.
 
-## Run
+This repository receives recorded clips, has them processed in the background, keeps track of people
+and their consent, trains the models, and answers live. The computer vision is in the pipeline
+repository, which this one imports.
 
-Needs [uv](https://docs.astral.sh/uv/), `ffmpeg`, and the `pipeline` repo checked out next to this one.
+| Repository | Role |
+|---|---|
+| [mindspeakai-cv-demo](https://github.com/mindspeakai-org/mindspeakai-cv-demo) | **Start here.** Explains the project and runs everything together |
+| [mindspeakai-cv-frontend](https://github.com/mindspeakai-org/mindspeakai-cv-frontend) | The dashboard that uses this API |
+| mindspeakai-cv-backend | This one |
+| [mindspeakai-cv-pipeline](https://github.com/mindspeakai-org/mindspeakai-cv-pipeline) | The computer vision, required by this |
+
+## Run it
+
+The easiest way is `./dev.sh` in the main repository, which has everything in the right place.
+
+To run only the API you need [uv](https://docs.astral.sh/uv/) (it installs Python for you) and
+[ffmpeg](https://ffmpeg.org), on macOS or Linux. The pipeline must be beside this folder and be
+called `pipeline`:
 
 ```sh
+git clone https://github.com/mindspeakai-org/mindspeakai-cv-backend.git backend
+git clone https://github.com/mindspeakai-org/mindspeakai-cv-pipeline.git pipeline
+cd backend
 uv sync
 uv run uvicorn demo_api.app:create_app --factory --host 127.0.0.1 --port 8000
-uv run pytest
 ```
 
-API docs are at http://127.0.0.1:8000/docs.
+Then open http://127.0.0.1:8000/docs to see every request and try it.
+
+| Setting | Meaning |
+|---|---|
+| `DEMO_DATA_DIR` | Where everything is stored. Default `data/` |
+| `DEMO_ORIGINS` | Addresses of dashboards allowed to call this, separated by commas. Default is port 3000 on this computer |
+
+## Finding your way around
+
+| File in `src/demo_api/` | What it does |
+|---|---|
+| `app.py` | Every request the API answers |
+| `store.py` | The database, and the folder of files for each clip |
+| `processing.py` | Runs the pipeline on uploaded clips, one at a time |
+| `training.py` | Trains the models and keeps the current ones ready |
+| `live.py` | Live recognition over a WebSocket |
+| `phone.py` | Serves phones on the same Wi-Fi |
+| `hosted.py`, `accounts.py` | Serves invited people over the internet |
+| `export.py` | Packs the models for a device |
+
+Before committing:
+
+```sh
+uv run pytest
+uv run ruff check .
+uv run ruff format .
+```
 
 ## Data and privacy
 
@@ -52,7 +97,7 @@ Sessions matter later: training must hold out whole sessions to measure accuracy
 
 ## On the internet
 
-`demo_api.hosted` runs the same API for invited people only. The root folder has the Docker setup.
+`demo_api.hosted` runs the same API for invited people only. The main repository has the Docker setup.
 
 - **Signing in** is by one-time link, with no passwords. Only hashes of links and logins are stored.
 - **The owner** can do everything. **A contributor** is one person, and reaches only their own clips,
@@ -66,7 +111,7 @@ Sessions matter later: training must hold out whole sessions to measure accuracy
 ## Phones
 
 `demo_api.phone` serves the exported dashboard and the API to phones on the same Wi-Fi. Start it
-with `phone.sh` in the root folder, which builds the dashboard first.
+with `phone.sh` in the main repository, which builds the dashboard first.
 
 - **HTTPS**, because browsers only allow the camera there. The certificate is self-signed, made for
   this computer's address and kept in `data/phone/`.
