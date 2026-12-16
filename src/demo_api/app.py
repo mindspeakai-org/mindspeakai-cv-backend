@@ -16,7 +16,7 @@ from pydantic import BaseModel, StringConstraints
 from . import config
 from .live import points, run_live
 from .processing import Processor
-from .store import Store
+from .store import Store, exclusive
 from .training import Trainer
 
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60)]
@@ -49,9 +49,10 @@ def create_app(data_dir: Path = config.DATA_DIR) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
-        processor.start()
-        yield
-        processor.stop()
+        with exclusive(data_dir):
+            processor.start()
+            yield
+            processor.stop()
 
     app = FastAPI(title="Activity demo API", lifespan=lifespan)
 
