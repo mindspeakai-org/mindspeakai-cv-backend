@@ -8,12 +8,23 @@ import cv2
 import numpy as np
 from cvpipeline.faces import FaceError, FaceReader, identify
 from cvpipeline.landmarks import ClipLandmarks
-from fastapi import FastAPI, HTTPException, Request, UploadFile, WebSocket
+from fastapi import Depends, FastAPI, HTTPException, Request, Response, UploadFile, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, StringConstraints
 
 from . import config
+from .accounts import (
+    COOKIE,
+    LOGIN_SECONDS,
+    OWNER,
+    SignedInOnly,
+    Viewer,
+    cookie_token,
+    digest,
+    new_link,
+    new_login,
+)
 from .live import points, run_live
 from .processing import Processor
 from .store import Store, exclusive
@@ -25,6 +36,18 @@ Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max
 class NewPerson(BaseModel):
     name: Name
     consent: Literal[True]  # recording someone requires their agreement
+
+
+class Join(BaseModel):
+    token: str
+    # These are for someone new. Anyone returning has already given them.
+    name: Name | None = None
+    consent: Literal[True] | None = None
+    adult: Literal[True] | None = None
+
+
+class NewLink(BaseModel):
+    person_id: int | None = None  # to let someone back in, instead of inviting someone new
 
 
 class NewActivity(BaseModel):
@@ -42,7 +65,8 @@ class ClipReview(BaseModel):
     accepted: bool
 
 
-def create_app(data_dir: Path = config.DATA_DIR) -> FastAPI:
+def create_app(data_dir: Path = config.DATA_DIR, hosted: bool = False) -> FastAPI:
+    """Without `hosted` there is no login: whoever can reach it is the owner."""
     store = Store(data_dir)
     processor = Processor(store)
     trainer = Trainer(store, processor, data_dir / "model")
@@ -54,7 +78,24 @@ def create_app(data_dir: Path = config.DATA_DIR) -> FastAPI:
             yield
             processor.stop()
 
-    app = FastAPI(title="Activity demo API", lifespan=lifespan)
+    docs = {"docs_url": None, "redoc_url": None, "openapi_url": None} if hosted else {}
+    app = FastAPI(title="Activity demo API", lifespan=lifespan, **docs)
+
+    # Added first so it runs last: other sites are refused before this, and the dashboard can
+    # read its refusals.
+    if hosted:
+        app.add_middleware(SignedInOnly, store=store)
+
+    def get_viewer(request: Request) -> Viewer:
+        return request.scope["viewer"] if hosted else OWNER
+
+    CurrentViewer = Annotated[Viewer, Depends(get_viewer)]
+
+    def check_owner(viewer: CurrentViewer) -> None:
+        if not viewer.is_owner:
+            raise HTTPException(403, "Only the organiser can do that")
+
+    owner_only = [Depends(check_owner)]
 
     @app.middleware("http")
     async def block_other_sites(request: Request, call_next):
@@ -67,27 +108,72 @@ def create_app(data_dir: Path = config.DATA_DIR) -> FastAPI:
     app.add_middleware(
         CORSMiddleware,
         allow_origins=config.ORIGINS,
+        allow_credentials=True,  # the dashboard always sends them, even if there is no login
         allow_methods=["*"],
         allow_headers=["*"],
     )
 
-    def get_clip(clip_id: int) -> dict:
+    def get_clip(clip_id: int, viewer: Viewer) -> dict:
         clip = store.clip(clip_id)
-        if clip is None:
+        if clip is None or not viewer.may_see(clip["person_id"]):
             raise HTTPException(404, "Clip not found")
         return clip
 
-    def get_ready_clip(clip_id: int) -> dict:
-        clip = get_clip(clip_id)
+    def get_ready_clip(clip_id: int, viewer: Viewer) -> dict:
+        clip = get_clip(clip_id, viewer)
         if clip["status"] != "ready":
             raise HTTPException(409, "Clip is not ready")
         return clip
 
-    @app.get("/people")
-    def list_people():
-        return store.people()
+    def check_person(person_id: int, viewer: Viewer) -> None:
+        if not viewer.may_see(person_id):
+            raise HTTPException(404, "Person not found")
 
-    @app.post("/people", status_code=201)
+    @app.get("/me")
+    def me(viewer: CurrentViewer):
+        return {"hosted": hosted, "owner": viewer.is_owner, "person_id": viewer.person_id}
+
+    if hosted:
+
+        @app.get("/health")
+        def health():
+            return {"ok": True}
+
+        @app.post("/join", status_code=204)
+        def join(body: Join, response: Response):
+            """Trade a one-time link for a login."""
+            agreed = body.consent and body.adult
+            cookie, login, expires_at = new_login()
+            try:
+                name = body.name if agreed else None
+                if not store.use_link(digest(body.token), name, login, expires_at):
+                    raise HTTPException(403, "This link has expired or was already used")
+            except ValueError as error:
+                raise HTTPException(422, "Your name and agreement are needed") from error
+            except sqlite3.IntegrityError as error:
+                raise HTTPException(409, "That name is taken. Add an initial") from error
+            response.set_cookie(
+                COOKIE, cookie, LOGIN_SECONDS, httponly=True, secure=True, samesite="strict"
+            )
+
+        @app.post("/sign-out", status_code=204)
+        def sign_out(request: Request, response: Response):
+            store.delete_login(digest(cookie_token(request.scope) or ""))
+            response.delete_cookie(COOKIE, secure=True, httponly=True, samesite="strict")
+
+        @app.post("/links", status_code=201, dependencies=owner_only)
+        def add_link(body: NewLink):
+            kind = "join" if body.person_id is None else "return"
+            try:
+                return {"token": new_link(store, kind, body.person_id)}
+            except sqlite3.IntegrityError as error:
+                raise HTTPException(404, "Person not found") from error
+
+    @app.get("/people")
+    def list_people(viewer: CurrentViewer):
+        return [person for person in store.people() if viewer.may_see(person["id"])]
+
+    @app.post("/people", status_code=201, dependencies=owner_only)
     def add_person(body: NewPerson):
         try:
             return store.add_person(body.name)
@@ -95,13 +181,15 @@ def create_app(data_dir: Path = config.DATA_DIR) -> FastAPI:
             raise HTTPException(409, "Someone with that name already exists") from error
 
     @app.delete("/people/{person_id}", status_code=204)
-    def delete_person(person_id: int):
+    def delete_person(person_id: int, viewer: CurrentViewer):
+        check_person(person_id, viewer)
         if not trainer.delete_person(person_id):
             raise HTTPException(404, "Person not found")
 
     @app.put("/people/{person_id}/face", status_code=204)
-    def enrol_face(person_id: int, images: list[UploadFile]):
+    def enrol_face(person_id: int, images: list[UploadFile], viewer: CurrentViewer):
         """Learn a face from several photos. Only measurements are kept, never the photos."""
+        check_person(person_id, viewer)
         people = {person["id"]: person["name"] for person in store.people()}
         if person_id not in people:
             raise HTTPException(404, "Person not found")
@@ -124,14 +212,16 @@ def create_app(data_dir: Path = config.DATA_DIR) -> FastAPI:
         matches = [identify(embedding, others) for embedding in embeddings]
         for person in set(matches) - {None}:
             if matches.count(person) > len(matches) / 2:
-                raise HTTPException(409, f"This face is already enrolled as {people[person]}")
+                who = f"as {people[person]}" if viewer.is_owner else "by someone else"
+                raise HTTPException(409, f"This face is already enrolled {who}")
         try:
             store.set_face(person_id, embeddings)
         except sqlite3.IntegrityError as error:
             raise HTTPException(404, "Person not found") from error
 
     @app.delete("/people/{person_id}/face", status_code=204)
-    def delete_face(person_id: int):
+    def delete_face(person_id: int, viewer: CurrentViewer):
+        check_person(person_id, viewer)
         if not store.delete_face(person_id):
             raise HTTPException(404, "No face enrolled")
 
@@ -139,14 +229,14 @@ def create_app(data_dir: Path = config.DATA_DIR) -> FastAPI:
     def list_activities():
         return store.activities()
 
-    @app.post("/activities", status_code=201)
+    @app.post("/activities", status_code=201, dependencies=owner_only)
     def add_activity(body: NewActivity):
         try:
             return store.add_activity(body.name, body.kind)
         except sqlite3.IntegrityError as error:
             raise HTTPException(409, "That activity already exists") from error
 
-    @app.delete("/activities/{activity_id}", status_code=204)
+    @app.delete("/activities/{activity_id}", status_code=204, dependencies=owner_only)
     def delete_activity(activity_id: int):
         try:
             if not store.delete_activity(activity_id):
@@ -155,7 +245,11 @@ def create_app(data_dir: Path = config.DATA_DIR) -> FastAPI:
             raise HTTPException(409, "Delete this activity's clips first") from error
 
     @app.post("/sessions", status_code=201)
-    def add_session(body: NewSession):
+    def add_session(body: NewSession, viewer: CurrentViewer):
+        if not viewer.may_see(body.person_id):
+            raise HTTPException(404, "Person or activity not found")
+        if body.copying_id is not None and not viewer.is_owner:
+            raise HTTPException(403, "Only the organiser can record copying")
         if body.copying_id == body.person_id:
             raise HTTPException(422, "Choose someone else to copy")
         try:
@@ -164,8 +258,9 @@ def create_app(data_dir: Path = config.DATA_DIR) -> FastAPI:
             raise HTTPException(404, "Person or activity not found") from error
 
     @app.post("/sessions/{session_id}/clips", status_code=201)
-    def upload_clip(session_id: int, video: UploadFile):
-        if store.session(session_id) is None:
+    def upload_clip(session_id: int, video: UploadFile, viewer: CurrentViewer):
+        session = store.session(session_id)
+        if session is None or not viewer.may_see(session["person_id"]):
             raise HTTPException(404, "Session not found")
         if not video.size:
             raise HTTPException(422, "The recording is empty")
@@ -189,28 +284,28 @@ def create_app(data_dir: Path = config.DATA_DIR) -> FastAPI:
         return clip
 
     @app.get("/clips")
-    def list_clips(session_id: int | None = None):
-        return store.clips(session_id)
+    def list_clips(viewer: CurrentViewer, session_id: int | None = None):
+        return [clip for clip in store.clips(session_id) if viewer.may_see(clip["person_id"])]
 
-    @app.patch("/clips/{clip_id}")
-    def review_clip(clip_id: int, body: ClipReview):
-        get_ready_clip(clip_id)
+    @app.patch("/clips/{clip_id}", dependencies=owner_only)
+    def review_clip(clip_id: int, body: ClipReview, viewer: CurrentViewer):
+        get_ready_clip(clip_id, viewer)
         store.set_accepted(clip_id, body.accepted)
-        return get_clip(clip_id)
+        return get_clip(clip_id, viewer)
 
     @app.delete("/clips/{clip_id}", status_code=204)
-    def delete_clip(clip_id: int):
-        store.delete_clip(get_clip(clip_id))
+    def delete_clip(clip_id: int, viewer: CurrentViewer):
+        store.delete_clip(get_clip(clip_id, viewer))
 
     @app.get("/clips/{clip_id}/video")
-    def clip_video(clip_id: int):
-        path = store.folder(get_ready_clip(clip_id)) / "video.mp4"
+    def clip_video(clip_id: int, viewer: CurrentViewer):
+        path = store.folder(get_ready_clip(clip_id, viewer)) / "video.mp4"
         return FileResponse(path, media_type="video/mp4", headers={"Cache-Control": "no-store"})
 
     @app.get("/clips/{clip_id}/landmarks")
-    def clip_landmarks(clip_id: int):
+    def clip_landmarks(clip_id: int, viewer: CurrentViewer):
         """Just what the overlay draws. Missing detections are null."""
-        data = ClipLandmarks.load(store.folder(get_ready_clip(clip_id)) / "landmarks.npz")
+        data = ClipLandmarks.load(store.folder(get_ready_clip(clip_id, viewer)) / "landmarks.npz")
         body = {
             "fps": data.fps,
             "width": data.width,
@@ -222,14 +317,15 @@ def create_app(data_dir: Path = config.DATA_DIR) -> FastAPI:
         return JSONResponse(body, headers={"Cache-Control": "no-store"})
 
     @app.get("/summary")
-    def summary():
-        return store.summary()
+    def summary(viewer: CurrentViewer):
+        return [row for row in store.summary() if viewer.may_see(row["person_id"])]
 
-    @app.get("/model")
+    # The report names everyone, so it is not for contributors.
+    @app.get("/model", dependencies=owner_only)
     def model_status():
         return trainer.status()
 
-    @app.post("/model/train", status_code=202)
+    @app.post("/model/train", status_code=202, dependencies=owner_only)
     def train_model():
         if not trainer.start():
             raise HTTPException(409, "Training is already running")
@@ -240,6 +336,10 @@ def create_app(data_dir: Path = config.DATA_DIR) -> FastAPI:
         # The check above only covers plain HTTP, and CORS doesn't apply to WebSockets at all.
         origin = socket.headers.get("origin")
         if origin and origin not in config.ORIGINS:
+            await socket.close(1008)
+            return
+        # It recognises anyone in view, and keeps a processor busy.
+        if hosted and not socket.scope["viewer"].is_owner:
             await socket.close(1008)
             return
         await run_live(socket, trainer, store)
