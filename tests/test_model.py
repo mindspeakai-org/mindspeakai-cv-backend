@@ -9,10 +9,12 @@ import cv2
 import cvpipeline
 import numpy as np
 import pytest
+from cvpipeline.bundle import Bundle
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from demo_api.app import create_app
+from demo_api.export import export
 from demo_api.store import Store
 
 # Reuse the pipeline's made-up people.
@@ -209,3 +211,17 @@ def test_older_databases_are_upgraded(tmp_path):
     Store(tmp_path)  # upgrading twice is harmless
     with store.connect() as db:
         assert "copying_id" in {row["name"] for row in db.execute("PRAGMA table_info(sessions)")}
+
+
+def test_export_for_a_device(recorded, tmp_path):
+    with pytest.raises(SystemExit, match="Train a model"):
+        export(tmp_path, tmp_path / "bundle")
+    store = recorded["store"]
+    store.set_face(recorded["sam"], np.eye(128, dtype=np.float32)[:5])
+    with TestClient(create_app(tmp_path)) as client:
+        train(client)
+    export(tmp_path, tmp_path / "bundle")
+    bundle = Bundle.load(tmp_path / "bundle")
+    assert bundle.names == {recorded["sam"]: "Sam"}  # nothing is known about Alex, so not named
+    assert bundle.gallery[recorded["sam"]].shape == (5, 128)
+    assert bundle.activity.labels == ["Combing", "Sitting still"]
