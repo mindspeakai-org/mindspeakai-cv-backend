@@ -6,12 +6,13 @@ from typing import Annotated, Literal
 
 import numpy as np
 from cvpipeline.landmarks import ClipLandmarks
-from fastapi import FastAPI, HTTPException, Request, UploadFile
+from fastapi import FastAPI, HTTPException, Request, UploadFile, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, StringConstraints
 
 from . import config
+from .live import points, run_live
 from .processing import Processor
 from .store import Store
 from .training import Trainer
@@ -192,10 +193,17 @@ def create_app(data_dir: Path = config.DATA_DIR) -> FastAPI:
             raise HTTPException(409, "Training is already running")
         return trainer.status()
 
+    @app.websocket("/live")
+    async def live(socket: WebSocket):
+        # The check above only covers plain HTTP, and CORS doesn't apply to WebSockets at all.
+        origin = socket.headers.get("origin")
+        if origin and origin not in config.ORIGINS:
+            await socket.close(1008)
+            return
+        await run_live(socket, trainer)
+
     return app
 
 
 def _frames(values: np.ndarray) -> list:
-    missing = np.isnan(values).any(axis=(1, 2))
-    rounded = np.round(values.astype(float), 4)
-    return [None if gone else frame.tolist() for gone, frame in zip(missing, rounded, strict=True)]
+    return [points(frame) for frame in values]
