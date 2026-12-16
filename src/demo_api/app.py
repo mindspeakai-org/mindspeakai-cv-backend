@@ -1,0 +1,189 @@
+import shutil
+import sqlite3
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Annotated, Literal
+
+import numpy as np
+from cvpipeline.landmarks import ClipLandmarks
+from fastapi import FastAPI, HTTPException, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, StringConstraints
+
+from . import config
+from .processing import Processor
+from .store import Store
+
+Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60)]
+
+
+class NewPerson(BaseModel):
+    name: Name
+    consent: Literal[True]  # recording someone requires their agreement
+
+
+class NewActivity(BaseModel):
+    name: Name
+    kind: Literal["action", "background"] = "action"
+
+
+class NewSession(BaseModel):
+    person_id: int
+    activity_id: int
+
+
+class ClipReview(BaseModel):
+    accepted: bool
+
+
+def create_app(data_dir: Path = config.DATA_DIR) -> FastAPI:
+    store = Store(data_dir)
+    processor = Processor(store)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        processor.start()
+        yield
+        processor.stop()
+
+    app = FastAPI(title="Activity demo API", lifespan=lifespan)
+
+    @app.middleware("http")
+    async def block_other_sites(request: Request, call_next):
+        """CORS stops other websites reading replies, but not sending uploads or deletes."""
+        origin = request.headers.get("origin")
+        if origin and origin not in config.ORIGINS:
+            return JSONResponse({"detail": "Origin not allowed"}, status_code=403)
+        return await call_next(request)
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=config.ORIGINS,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    def get_clip(clip_id: int) -> dict:
+        clip = store.clip(clip_id)
+        if clip is None:
+            raise HTTPException(404, "Clip not found")
+        return clip
+
+    def get_ready_clip(clip_id: int) -> dict:
+        clip = get_clip(clip_id)
+        if clip["status"] != "ready":
+            raise HTTPException(409, "Clip is not ready")
+        return clip
+
+    @app.get("/people")
+    def list_people():
+        return store.people()
+
+    @app.post("/people", status_code=201)
+    def add_person(body: NewPerson):
+        try:
+            return store.add_person(body.name)
+        except sqlite3.IntegrityError as error:
+            raise HTTPException(409, "Someone with that name already exists") from error
+
+    @app.delete("/people/{person_id}", status_code=204)
+    def delete_person(person_id: int):
+        if not store.delete_person(person_id):
+            raise HTTPException(404, "Person not found")
+
+    @app.get("/activities")
+    def list_activities():
+        return store.activities()
+
+    @app.post("/activities", status_code=201)
+    def add_activity(body: NewActivity):
+        try:
+            return store.add_activity(body.name, body.kind)
+        except sqlite3.IntegrityError as error:
+            raise HTTPException(409, "That activity already exists") from error
+
+    @app.delete("/activities/{activity_id}", status_code=204)
+    def delete_activity(activity_id: int):
+        try:
+            if not store.delete_activity(activity_id):
+                raise HTTPException(404, "Activity not found")
+        except sqlite3.IntegrityError as error:
+            raise HTTPException(409, "Delete this activity's clips first") from error
+
+    @app.post("/sessions", status_code=201)
+    def add_session(body: NewSession):
+        try:
+            return store.add_session(body.person_id, body.activity_id)
+        except sqlite3.IntegrityError as error:
+            raise HTTPException(404, "Person or activity not found") from error
+
+    @app.post("/sessions/{session_id}/clips", status_code=201)
+    def upload_clip(session_id: int, video: UploadFile):
+        if store.session(session_id) is None:
+            raise HTTPException(404, "Session not found")
+        if not video.size:
+            raise HTTPException(422, "The recording is empty")
+        if video.size > config.MAX_UPLOAD_BYTES:
+            raise HTTPException(413, "The recording is too large")
+
+        clip = store.add_clip(session_id)
+        try:
+            folder = store.folder(clip)
+            folder.mkdir(parents=True)
+            with (folder / "upload").open("wb") as target:
+                shutil.copyfileobj(video.file, target)
+        except OSError:
+            store.delete_clip(clip)
+            raise
+        if store.clip(clip["id"]) is None:
+            # The person was deleted while we were writing their file.
+            shutil.rmtree(folder, ignore_errors=True)
+            raise HTTPException(404, "Session not found")
+        processor.submit(clip["id"])
+        return clip
+
+    @app.get("/clips")
+    def list_clips(session_id: int | None = None):
+        return store.clips(session_id)
+
+    @app.patch("/clips/{clip_id}")
+    def review_clip(clip_id: int, body: ClipReview):
+        get_ready_clip(clip_id)
+        store.set_accepted(clip_id, body.accepted)
+        return get_clip(clip_id)
+
+    @app.delete("/clips/{clip_id}", status_code=204)
+    def delete_clip(clip_id: int):
+        store.delete_clip(get_clip(clip_id))
+
+    @app.get("/clips/{clip_id}/video")
+    def clip_video(clip_id: int):
+        path = store.folder(get_ready_clip(clip_id)) / "video.mp4"
+        return FileResponse(path, media_type="video/mp4", headers={"Cache-Control": "no-store"})
+
+    @app.get("/clips/{clip_id}/landmarks")
+    def clip_landmarks(clip_id: int):
+        """Just what the overlay draws. Missing detections are null."""
+        data = ClipLandmarks.load(store.folder(get_ready_clip(clip_id)) / "landmarks.npz")
+        body = {
+            "fps": data.fps,
+            "width": data.width,
+            "height": data.height,
+            "pose": _frames(data.pose[:, :, [0, 1, 3]]),
+            "left_hand": _frames(data.hands[:, 0, :, :2]),
+            "right_hand": _frames(data.hands[:, 1, :, :2]),
+        }
+        return JSONResponse(body, headers={"Cache-Control": "no-store"})
+
+    @app.get("/summary")
+    def summary():
+        return store.summary()
+
+    return app
+
+
+def _frames(points: np.ndarray) -> list:
+    missing = np.isnan(points).any(axis=(1, 2))
+    rounded = np.round(points.astype(float), 4)
+    return [None if gone else frame.tolist() for gone, frame in zip(missing, rounded, strict=True)]
