@@ -17,7 +17,9 @@ API docs are at http://127.0.0.1:8000/docs.
 ## Data and privacy
 
 - Everything is stored in `data/` (change with `DEMO_DATA_DIR`), which git ignores.
-- There is no login. Keep it on `127.0.0.1`; don't expose it to a network as it is.
+- `demo_api.app` has no login. Keep it on `127.0.0.1`. To reach it from a phone, use
+  `demo_api.phone`, below.
+- Only one server may use a data folder at a time.
 - Only the dashboard's address may call the API from a browser (change with `DEMO_ORIGINS`).
 - Adding a person requires consent. Deleting a person deletes their clips, landmarks and records,
   clips of others copying them,
@@ -47,3 +49,27 @@ Sessions matter later: training must hold out whole sessions to measure accuracy
   recognised person is moving as usual or copying someone. The message
   format is described in `live.py`.
 - The model lives in `data/model/`. Never load a model file from someone else: the format can run code.
+
+## Phones
+
+`demo_api.phone` serves the exported dashboard and the API to phones on the same Wi-Fi. Start it
+with `phone.sh` in the root folder, which builds the dashboard first.
+
+- **HTTPS**, because browsers only allow the camera there. The certificate is self-signed, made for
+  this computer's address and kept in `data/phone/`.
+- **Pairing**: every API call needs a cookie that a phone gets by entering a one-time code from this
+  computer's terminal. 10 wrong guesses replace the code. Restarting the server unpairs every phone.
+- It listens only on this computer's Wi-Fi address. Nothing is reachable from the internet unless
+  your router forwards the port.
+
+A self-signed certificate doesn't prove to the phone that it is talking to this computer. That is
+fine at home; don't use it on a network with people you don't trust.
+
+## Devices
+
+```sh
+uv run python -m demo_api.export path/to/bundle
+```
+
+Packs the models, names and faces to run with `cvdevice` from the `pipeline` repo. The bundle is
+personal data, and deleting someone here does not reach bundles already copied elsewhere.
