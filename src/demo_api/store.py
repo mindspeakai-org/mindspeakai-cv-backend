@@ -7,6 +7,7 @@ import fcntl
 import json
 import shutil
 import sqlite3
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -48,6 +49,19 @@ CREATE TABLE IF NOT EXISTS clips (
     quality TEXT,
     error TEXT,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+-- Only used when hosted; see accounts.py. Without a person, they are the owner's.
+CREATE TABLE IF NOT EXISTS links (
+    digest TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('join', 'return', 'owner')),
+    person_id INTEGER REFERENCES people (id) ON DELETE CASCADE,
+    expires_at INTEGER NOT NULL,
+    CHECK ((kind = 'return') = (person_id IS NOT NULL))
+);
+CREATE TABLE IF NOT EXISTS logins (
+    digest TEXT PRIMARY KEY,
+    person_id INTEGER REFERENCES people (id) ON DELETE CASCADE,
+    expires_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS clips_session ON clips (session_id);
 CREATE INDEX IF NOT EXISTS sessions_person ON sessions (person_id);
@@ -135,6 +149,57 @@ class Store:
             _remove(folder)
         return found
 
+    # Links and logins
+
+    def add_link(self, digest: str, kind: str, person_id: int | None, expires_at: int) -> None:
+        """Raises sqlite3.IntegrityError if the person does not exist."""
+        with self.connect() as db:
+            db.execute("DELETE FROM links WHERE expires_at <= ?", (int(time.time()),))
+            db.execute(
+                "INSERT INTO links VALUES (?, ?, ?, ?)", (digest, kind, person_id, expires_at)
+            )
+
+    def use_link(self, link: str, name: str | None, login: str, expires_at: int) -> bool:
+        """Trade a link for a login, adding the person if it is for someone new.
+
+        False if the link doesn't work. If anything fails, the link still works afterwards.
+        Raises ValueError if a name is needed, and sqlite3.IntegrityError if it is taken.
+        """
+        now = int(time.time())
+        with self.connect() as db:
+            found = db.execute(
+                "DELETE FROM links WHERE digest = ? AND expires_at > ? RETURNING kind, person_id",
+                (link, now),
+            ).fetchall()
+            if not found:
+                return False
+            person_id = found[0]["person_id"]
+            if found[0]["kind"] == "join":
+                if name is None:
+                    raise ValueError("A name is needed")
+                person_id = db.execute("INSERT INTO people (name) VALUES (?)", (name,)).lastrowid
+            db.execute("DELETE FROM logins WHERE expires_at <= ?", (now,))
+            db.execute("INSERT INTO logins VALUES (?, ?, ?)", (login, person_id, expires_at))
+            return True
+
+    def login(self, digest: str) -> dict | None:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT person_id FROM logins WHERE digest = ? AND expires_at > ?",
+                (digest, int(time.time())),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def delete_login(self, digest: str) -> None:
+        with self.connect() as db:
+            db.execute("DELETE FROM logins WHERE digest = ?", (digest,))
+
+    def revoke_owner(self) -> None:
+        """Sign out every owner browser and cancel unused owner links."""
+        with self.connect() as db:
+            db.execute("DELETE FROM logins WHERE person_id IS NULL")
+            db.execute("DELETE FROM links WHERE kind = 'owner'")
+
     # Faces
 
     def set_face(self, person_id: int, embeddings: np.ndarray) -> None:
@@ -219,6 +284,14 @@ class Store:
         with self.connect() as db:
             row = db.execute(f"{CLIP_QUERY} WHERE clips.id = ?", (clip_id,)).fetchone()
             return _clip(row) if row else None
+
+    def count_clips(self, person_id: int) -> int:
+        with self.connect() as db:
+            return db.execute(
+                "SELECT COUNT(*) FROM clips JOIN sessions ON sessions.id = clips.session_id"
+                " WHERE person_id = ?",
+                (person_id,),
+            ).fetchone()[0]
 
     def unprocessed(self) -> list[int]:
         with self.connect() as db:
