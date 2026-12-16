@@ -50,6 +50,19 @@ Sessions matter later: training must hold out whole sessions to measure accuracy
   format is described in `live.py`.
 - The model lives in `data/model/`. Never load a model file from someone else: the format can run code.
 
+## On the internet
+
+`demo_api.hosted` runs the same API for invited people only. The root folder has the Docker setup.
+
+- **Signing in** is by one-time link, with no passwords. Only hashes of links and logins are stored.
+- **The owner** can do everything. **A contributor** is one person, and reaches only their own clips,
+  face and details. They can't train, use Live, or choose which clips are used.
+- Every request is refused unless signed in, except `POST /join` and `GET /health`. A new route is
+  open to contributors unless it has `dependencies=owner_only`; `tests/test_hosted.py` fails until
+  you decide which.
+- Contributors can keep 400 clips of up to 40 MB each. Uploads stop when 2 GB of disk is left.
+- It won't start without `DEMO_ORIGINS` set to the dashboard's HTTPS address.
+
 ## Phones
 
 `demo_api.phone` serves the exported dashboard and the API to phones on the same Wi-Fi. Start it
