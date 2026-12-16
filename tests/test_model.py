@@ -21,15 +21,15 @@ from movement import person  # noqa: E402
 QUALITY = {"ok": True, "problems": []}
 
 
-def record(store, person_id, activity_id, move, count=6):
+def record(store, person_id, activity_id, move, count=6, **style):
     """Add processed clips over two sessions, as if they had been uploaded."""
     for s in range(2):
         session = store.add_session(person_id, activity_id)
         for i in range(count // 2):
             clip = store.add_clip(session["id"])
             store.folder(clip).mkdir(parents=True)
-            seed = activity_id * 100 + s * 10 + i
-            person(move, seed=seed).save(store.folder(clip) / "landmarks.npz")
+            seed = person_id * 1000 + activity_id * 100 + s * 10 + i
+            person(move, seed=seed, **style).save(store.folder(clip) / "landmarks.npz")
             store.finish_clip(clip["id"], QUALITY)
 
 
@@ -136,3 +136,21 @@ def test_live_needs_a_model_and_the_dashboard(client):
     with pytest.raises(WebSocketDisconnect):
         with client.websocket_connect("/live", headers={"Origin": "https://evil.example"}):
             pass
+
+
+def test_styles_need_two_people(recorded, tmp_path):
+    with TestClient(create_app(tmp_path)) as client:
+        styles = train(client)["styles"]
+        assert styles["reports"] == {}
+        assert "from each of 2 people" in styles["left_out"]["Combing"]
+
+        alex = recorded["alex"]
+        record(recorded["store"], alex, recorded["combing"], "comb", left_handed=True)
+        assert client.get("/model").json()["out_of_date"]
+        report = train(client)["styles"]["reports"]["Combing"]
+        assert report["people"] == [str(recorded["sam"]), str(alex)]
+        assert report["recognised"] >= 10 and report["mistaken"] == 0
+        assert report["traits"][str(alex)]["hand"] == "left"
+
+        client.delete(f"/people/{alex}")
+        assert client.get("/model").json()["styles"] is None

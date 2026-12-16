@@ -238,7 +238,7 @@ def create_app(data_dir: Path = config.DATA_DIR) -> FastAPI:
         if origin and origin not in config.ORIGINS:
             await socket.close(1008)
             return
-        await run_live(socket, trainer)
+        await run_live(socket, trainer, store)
 
     return app
 

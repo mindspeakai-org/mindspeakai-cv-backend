@@ -1,15 +1,18 @@
-"""Train the activity model in the background and keep the current one ready for use."""
+"""Train the activity and style models in the background and keep the current ones ready."""
 
 import json
 import logging
 import shutil
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Lock
 
-from cvpipeline.activity import ActivityModel, Example, TrainingError, train
+from cvpipeline.activity import train
+from cvpipeline.classifier import Classifier, Example, TrainingError
+from cvpipeline.features import clip_windows
 from cvpipeline.landmarks import ClipLandmarks
+from cvpipeline.style import StyleModel, train_styles
 
 from .processing import Processor
 from .store import Store
@@ -17,23 +20,33 @@ from .store import Store
 log = logging.getLogger(__name__)
 
 
+@dataclass
+class Models:
+    activity: Classifier
+    style: StyleModel  # people are labelled by id, as text
+
+
 class Trainer:
     def __init__(self, store: Store, processor: Processor, folder: Path):
         self.store = store
         self.processor = processor
         self.folder = folder
-        self.lock = Lock()  # held while the model, or the people it was trained on, change
+        self.lock = Lock()  # held while the models, or the people it was trained on, change
         self.training = False
         self.error: str | None = None
-        self.model: ActivityModel | None = None
+        self.models: Models | None = None
         self.info: dict | None = None
         self._load()
 
     def _load(self) -> None:
-        model, info = self.folder / "model.joblib", self.folder / "info.json"
-        if model.exists() and info.exists():
-            self.model = ActivityModel.load(model)
-            self.info = json.loads(info.read_text()) if self.model else None
+        info = self.folder / "info.json"
+        if not info.exists():
+            return
+        activity = Classifier.load(self.folder / "activity.joblib")
+        style = StyleModel.load(self.folder / "style.joblib")
+        if activity and style:
+            self.models = Models(activity, style)
+            self.info = json.loads(info.read_text())
 
     def start(self) -> bool:
         """Queue training after any clips still being processed. False if already under way."""
@@ -53,6 +66,7 @@ class Trainer:
             "error": error,
             "trained_at": info["trained_at"] if info else None,
             "report": info["report"] if info else None,
+            "styles": info["styles"] if info else None,
             "out_of_date": bool(info) and set(info["clip_ids"]) != current,
         }
 
@@ -61,7 +75,7 @@ class Trainer:
         with self.lock:
             found = self.store.delete_person(person_id)
             if self.info and person_id in self.info["person_ids"]:
-                self.model = self.info = None
+                self.models = self.info = None
                 if self.folder.exists():
                     shutil.rmtree(self.folder)
             return found
@@ -70,18 +84,36 @@ class Trainer:
         error = None
         try:
             clips = self.store.training_clips()
-            model, report = train([self._example(clip) for clip in clips])
+            movement = [clip_windows(self._landmarks(clip)) for clip in clips]
+            activity, report = train(
+                [
+                    Example(
+                        clip["activity"], clip["session_id"], features, clip["kind"] == "background"
+                    )
+                    for clip, features in zip(clips, movement, strict=True)
+                ]
+            )
+            by_activity: dict[str, list[Example]] = {}
+            for clip, features in zip(clips, movement, strict=True):
+                if clip["kind"] == "action":
+                    example = Example(str(clip["person_id"]), clip["session_id"], features)
+                    by_activity.setdefault(clip["activity"], []).append(example)
+            style, style_reports, left_out = train_styles(by_activity)
             info = {
                 "trained_at": datetime.now(UTC).isoformat(timespec="seconds"),
                 "clip_ids": [clip["id"] for clip in clips],
                 "person_ids": sorted({clip["person_id"] for clip in clips}),
                 "report": asdict(report),
+                "styles": {
+                    "reports": {name: asdict(found) for name, found in style_reports.items()},
+                    "left_out": left_out,
+                },
             }
             with self.lock:
                 remaining = {person["id"] for person in self.store.people()}
                 if not remaining.issuperset(info["person_ids"]):
                     raise TrainingError("Someone was deleted during training. Train again")
-                self._save(model, info)
+                self._save(Models(activity, style), info)
         except TrainingError as problem:
             error = str(problem)
         except FileNotFoundError:
@@ -93,22 +125,18 @@ class Trainer:
             with self.lock:
                 self.training, self.error = False, error
 
-    def _example(self, clip: dict) -> Example:
-        return Example.from_clip(
-            ClipLandmarks.load(self.store.folder(clip) / "landmarks.npz"),
-            activity=clip["activity"],
-            background=clip["kind"] == "background",
-            session=clip["session_id"],
-        )
+    def _landmarks(self, clip: dict) -> ClipLandmarks:
+        return ClipLandmarks.load(self.store.folder(clip) / "landmarks.npz")
 
-    def _save(self, model: ActivityModel, info: dict) -> None:
+    def _save(self, models: Models, info: dict) -> None:
         """Swap in the whole folder, so a model never sits next to another model's report."""
         fresh = self.folder.with_suffix(".new")
         shutil.rmtree(fresh, ignore_errors=True)
         fresh.mkdir(parents=True)
-        model.save(fresh / "model.joblib")
+        models.activity.save(fresh / "activity.joblib")
+        models.style.save(fresh / "style.joblib")
         (fresh / "info.json").write_text(json.dumps(info))
         if self.folder.exists():
             shutil.rmtree(self.folder)
         fresh.rename(self.folder)
-        self.model, self.info = model, info
+        self.models, self.info = models, info
