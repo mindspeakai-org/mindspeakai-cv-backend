@@ -1,0 +1,212 @@
+"""SQLite records, plus the folder of files for each clip.
+
+Files live in data/clips/<person id>/<clip id>/, so deleting a person is deleting one folder.
+"""
+
+import json
+import shutil
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS people (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    consented_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+CREATE TABLE IF NOT EXISTS activities (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    kind TEXT NOT NULL CHECK (kind IN ('action', 'background'))
+);
+-- One sitting. Training must hold out whole sessions, or accuracy looks better than it is.
+CREATE TABLE IF NOT EXISTS sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    person_id INTEGER NOT NULL REFERENCES people (id) ON DELETE CASCADE,
+    activity_id INTEGER NOT NULL REFERENCES activities (id),
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+CREATE TABLE IF NOT EXISTS clips (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL REFERENCES sessions (id) ON DELETE CASCADE,
+    status TEXT NOT NULL DEFAULT 'processing'
+        CHECK (status IN ('processing', 'ready', 'failed')),
+    accepted INTEGER NOT NULL DEFAULT 0,
+    quality TEXT,
+    error TEXT,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS clips_session ON clips (session_id);
+CREATE INDEX IF NOT EXISTS sessions_person ON sessions (person_id);
+"""
+
+CLIP_QUERY = """
+SELECT clips.*, sessions.person_id, sessions.activity_id,
+       people.name AS person, activities.name AS activity, activities.kind
+FROM clips
+JOIN sessions ON sessions.id = clips.session_id
+JOIN people ON people.id = sessions.person_id
+JOIN activities ON activities.id = sessions.activity_id
+"""
+
+
+class Store:
+    def __init__(self, data_dir: Path):
+        self.clips_dir = data_dir / "clips"
+        self.database = data_dir / "demo.sqlite3"
+        self.clips_dir.mkdir(parents=True, exist_ok=True)
+        data_dir.chmod(0o700)
+        with self.connect() as db:
+            db.executescript(SCHEMA)
+
+    @contextmanager
+    def connect(self) -> Iterator[sqlite3.Connection]:
+        db = sqlite3.connect(self.database, timeout=10)
+        try:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA foreign_keys = ON")
+            # Overwrite deleted rows so removed people don't linger in the file.
+            db.execute("PRAGMA secure_delete = ON")
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    # People
+
+    def people(self) -> list[dict]:
+        with self.connect() as db:
+            return [dict(row) for row in db.execute("SELECT * FROM people ORDER BY name")]
+
+    def add_person(self, name: str) -> dict:
+        with self.connect() as db:
+            row = db.execute("INSERT INTO people (name) VALUES (?) RETURNING *", (name,))
+            return dict(row.fetchone())
+
+    def delete_person(self, person_id: int) -> bool:
+        # Row first: a clip being processed right now sees it is gone and cleans up after itself.
+        with self.connect() as db:
+            found = db.execute("DELETE FROM people WHERE id = ?", (person_id,)).rowcount > 0
+        _remove(self.clips_dir / str(person_id))
+        return found
+
+    # Activities
+
+    def activities(self) -> list[dict]:
+        with self.connect() as db:
+            return [dict(row) for row in db.execute("SELECT * FROM activities ORDER BY name")]
+
+    def add_activity(self, name: str, kind: str) -> dict:
+        with self.connect() as db:
+            row = db.execute(
+                "INSERT INTO activities (name, kind) VALUES (?, ?) RETURNING *", (name, kind)
+            )
+            return dict(row.fetchone())
+
+    def delete_activity(self, activity_id: int) -> bool:
+        """Raises sqlite3.IntegrityError if clips still use it."""
+        with self.connect() as db:
+            db.execute(
+                "DELETE FROM sessions WHERE activity_id = ?"
+                " AND id NOT IN (SELECT session_id FROM clips)",
+                (activity_id,),
+            )
+            return db.execute("DELETE FROM activities WHERE id = ?", (activity_id,)).rowcount > 0
+
+    # Sessions
+
+    def add_session(self, person_id: int, activity_id: int) -> dict:
+        with self.connect() as db:
+            row = db.execute(
+                "INSERT INTO sessions (person_id, activity_id) VALUES (?, ?) RETURNING *",
+                (person_id, activity_id),
+            )
+            return dict(row.fetchone())
+
+    def session(self, session_id: int) -> dict | None:
+        with self.connect() as db:
+            row = db.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            return dict(row) if row else None
+
+    # Clips
+
+    def add_clip(self, session_id: int) -> dict:
+        with self.connect() as db:
+            clip_id = db.execute(
+                "INSERT INTO clips (session_id) VALUES (?)", (session_id,)
+            ).lastrowid
+        return self.clip(clip_id)
+
+    def clips(self, session_id: int | None = None) -> list[dict]:
+        where = "WHERE clips.session_id = ?" if session_id else ""
+        with self.connect() as db:
+            rows = db.execute(
+                f"{CLIP_QUERY} {where} ORDER BY clips.id DESC", (session_id,) if session_id else ()
+            )
+            return [_clip(row) for row in rows]
+
+    def clip(self, clip_id: int) -> dict | None:
+        with self.connect() as db:
+            row = db.execute(f"{CLIP_QUERY} WHERE clips.id = ?", (clip_id,)).fetchone()
+            return _clip(row) if row else None
+
+    def unprocessed(self) -> list[int]:
+        with self.connect() as db:
+            rows = db.execute("SELECT id FROM clips WHERE status = 'processing' ORDER BY id")
+            return [row["id"] for row in rows]
+
+    def finish_clip(self, clip_id: int, quality: dict) -> None:
+        with self.connect() as db:
+            db.execute(
+                "UPDATE clips SET status = 'ready', quality = ?, accepted = ? WHERE id = ?",
+                (json.dumps(quality), quality["ok"], clip_id),
+            )
+
+    def fail_clip(self, clip_id: int, error: str) -> None:
+        with self.connect() as db:
+            db.execute(
+                "UPDATE clips SET status = 'failed', error = ? WHERE id = ?", (error, clip_id)
+            )
+
+    def set_accepted(self, clip_id: int, accepted: bool) -> None:
+        with self.connect() as db:
+            db.execute("UPDATE clips SET accepted = ? WHERE id = ?", (accepted, clip_id))
+
+    def delete_clip(self, clip: dict) -> None:
+        with self.connect() as db:
+            db.execute("DELETE FROM clips WHERE id = ?", (clip["id"],))
+        _remove(self.folder(clip))
+
+    def folder(self, clip: dict) -> Path:
+        return self.clips_dir / str(clip["person_id"]) / str(clip["id"])
+
+    # Overview
+
+    def summary(self) -> list[dict]:
+        """Usable clips and the number of separate sessions, per person and activity."""
+        with self.connect() as db:
+            rows = db.execute(
+                """
+                SELECT person_id, activity_id, COUNT(*) AS clips,
+                       COUNT(DISTINCT session_id) AS sessions
+                FROM clips JOIN sessions ON sessions.id = clips.session_id
+                WHERE status = 'ready' AND accepted = 1
+                GROUP BY person_id, activity_id
+                """
+            )
+            return [dict(row) for row in rows]
+
+
+def _clip(row: sqlite3.Row) -> dict:
+    clip = dict(row)
+    clip["accepted"] = bool(clip["accepted"])
+    clip["quality"] = json.loads(clip["quality"]) if clip["quality"] else None
+    return clip
+
+
+def _remove(folder: Path) -> None:
+    """Delete a folder, and report it if the files could not be removed."""
+    if folder.exists():
+        shutil.rmtree(folder)
