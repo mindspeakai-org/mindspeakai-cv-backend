@@ -21,6 +21,8 @@ API docs are at http://127.0.0.1:8000/docs.
 - Only the dashboard's address may call the API from a browser (change with `DEMO_ORIGINS`).
 - Adding a person requires consent. Deleting a person deletes their clips, landmarks and records,
   and the trained model if it learned from them.
+- Enrolling a face keeps measurements of it, never the photos. `PUT /people/{id}/face` replaces
+  them and `DELETE` removes them. They are used for live recognition only, never for training.
 - Live camera frames are processed in memory and never stored.
 - The original upload is deleted once converted; the H.264 copy is kept for replay.
 
@@ -36,6 +38,8 @@ Sessions matter later: training must hold out whole sessions to measure accuracy
 
 - `POST /model/train` trains on every accepted clip, after any clips still being processed.
   `GET /model` gives progress, the accuracy report, and whether clips have changed since.
-- `WS /live` takes camera frames and replies with landmarks and the current activity. The message
+- Training also learns each person's style for activities that 2 or more people have recorded.
+- `WS /live` takes camera frames and replies with landmarks, who it is (from the face), the
+  activity, and whose style it looks like (from movement alone). The message
   format is described in `live.py`.
 - The model lives in `data/model/`. Never load a model file from someone else: the format can run code.
