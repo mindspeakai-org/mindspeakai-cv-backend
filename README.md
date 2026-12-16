@@ -19,7 +19,9 @@ API docs are at http://127.0.0.1:8000/docs.
 - Everything is stored in `data/` (change with `DEMO_DATA_DIR`), which git ignores.
 - There is no login. Keep it on `127.0.0.1`; don't expose it to a network as it is.
 - Only the dashboard's address may call the API from a browser (change with `DEMO_ORIGINS`).
-- Adding a person requires consent. Deleting a person deletes their clips, landmarks and records.
+- Adding a person requires consent. Deleting a person deletes their clips, landmarks and records,
+  and the trained model if it learned from them.
+- Live camera frames are processed in memory and never stored.
 - The original upload is deleted once converted; the H.264 copy is kept for replay.
 
 ## How a clip moves through
@@ -29,3 +31,11 @@ API docs are at http://127.0.0.1:8000/docs.
 3. Good takes are accepted automatically. Anyone can override that when reviewing.
 
 Sessions matter later: training must hold out whole sessions to measure accuracy honestly.
+
+## Training and live recognition
+
+- `POST /model/train` trains on every accepted clip, after any clips still being processed.
+  `GET /model` gives progress, the accuracy report, and whether clips have changed since.
+- `WS /live` takes camera frames and replies with landmarks and the current activity. The message
+  format is described in `live.py`.
+- The model lives in `data/model/`. Never load a model file from someone else: the format can run code.
