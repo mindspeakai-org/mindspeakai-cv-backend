@@ -12,7 +12,7 @@ from cvpipeline.activity import train
 from cvpipeline.classifier import Classifier, Example, TrainingError
 from cvpipeline.features import clip_windows
 from cvpipeline.landmarks import ClipLandmarks
-from cvpipeline.style import StyleModel, train_styles
+from cvpipeline.style import Copy, StyleModel, train_styles
 
 from .processing import Processor
 from .store import Store
@@ -60,7 +60,7 @@ class Trainer:
     def status(self) -> dict:
         with self.lock:
             info, training, error = self.info, self.training, self.error
-        current = {clip["id"] for clip in self.store.training_clips()}
+        current = {clip["id"] for clip in self.store.accepted_clips()}
         return {
             "training": training,
             "error": error,
@@ -83,7 +83,8 @@ class Trainer:
     def _train(self) -> None:
         error = None
         try:
-            clips = self.store.training_clips()
+            accepted = self.store.accepted_clips()
+            clips = [clip for clip in accepted if clip["copying_id"] is None]
             movement = [clip_windows(self._landmarks(clip)) for clip in clips]
             activity, report = train(
                 [
@@ -98,11 +99,20 @@ class Trainer:
                 if clip["kind"] == "action":
                     example = Example(str(clip["person_id"]), clip["session_id"], features)
                     by_activity.setdefault(clip["activity"], []).append(example)
-            style, style_reports, left_out = train_styles(by_activity)
+            copies: dict[str, list[Copy]] = {}
+            for clip in accepted:
+                if clip["copying_id"] is not None:
+                    copy = Copy(
+                        str(clip["person_id"]),
+                        str(clip["copying_id"]),
+                        clip_windows(self._landmarks(clip)),
+                    )
+                    copies.setdefault(clip["activity"], []).append(copy)
+            style, style_reports, left_out = train_styles(by_activity, copies)
             info = {
                 "trained_at": datetime.now(UTC).isoformat(timespec="seconds"),
-                "clip_ids": [clip["id"] for clip in clips],
-                "person_ids": sorted({clip["person_id"] for clip in clips}),
+                "clip_ids": [clip["id"] for clip in accepted],
+                "person_ids": sorted({clip["person_id"] for clip in accepted}),
                 "report": asdict(report),
                 "styles": {
                     "reports": {name: asdict(found) for name, found in style_reports.items()},
