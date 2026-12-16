@@ -1,0 +1,36 @@
+[project]
+name = "demo-api"
+version = "0.1.0"
+description = "API and storage for recording activity clips"
+readme = "README.md"
+authors = [
+    { name = "Chaal Pritam", email = "chaalpritam@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "cvpipeline",
+    "fastapi>=0.168.1",
+    "python-multipart>=0.0.34",
+    "uvicorn[standard]>=0.58.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.11.6,<0.12.0"]
+build-backend = "uv_build"
+
+[tool.uv.sources]
+cvpipeline = { path = "../pipeline", editable = true }
+
+[dependency-groups]
+dev = [
+    "httpx>=0.29.0",
+    "pytest>=9.2.0",
+    "ruff>=0.17.7",
+]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["B008"] # FastAPI declares parameters with calls in defaults
