@@ -3,6 +3,7 @@
 Files live in data/clips/<person id>/<clip id>/, so deleting a person is deleting one folder.
 """
 
+import fcntl
 import json
 import shutil
 import sqlite3
@@ -62,6 +63,23 @@ JOIN people ON people.id = sessions.person_id
 LEFT JOIN people AS copied ON copied.id = sessions.copying_id
 JOIN activities ON activities.id = sessions.activity_id
 """
+
+
+@contextmanager
+def exclusive(data_dir: Path) -> Iterator[None]:
+    """Allow one server per data folder.
+
+    Two would process the same clips, and one could keep using a model that the other deleted
+    along with a person.
+    """
+    with (data_dir / ".lock").open("w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise RuntimeError(
+                "Another backend is already using this data. Stop it first"
+            ) from error
+        yield
 
 
 class Store:
