@@ -10,11 +10,19 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+import numpy as np
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS people (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE COLLATE NOCASE,
     consented_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+-- Measurements of a face, one row per image. The images themselves are not kept.
+CREATE TABLE IF NOT EXISTS faces (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    person_id INTEGER NOT NULL REFERENCES people (id) ON DELETE CASCADE,
+    embedding BLOB NOT NULL
 );
 CREATE TABLE IF NOT EXISTS activities (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -78,12 +86,16 @@ class Store:
 
     def people(self) -> list[dict]:
         with self.connect() as db:
-            return [dict(row) for row in db.execute("SELECT * FROM people ORDER BY name")]
+            rows = db.execute(
+                "SELECT *, id IN (SELECT person_id FROM faces) AS has_face"
+                " FROM people ORDER BY name"
+            )
+            return [{**row, "has_face": bool(row["has_face"])} for row in rows]
 
     def add_person(self, name: str) -> dict:
         with self.connect() as db:
             row = db.execute("INSERT INTO people (name) VALUES (?) RETURNING *", (name,))
-            return dict(row.fetchone())
+            return {**row.fetchone(), "has_face": False}
 
     def delete_person(self, person_id: int) -> bool:
         # Row first: a clip being processed right now sees it is gone and cleans up after itself.
@@ -91,6 +103,30 @@ class Store:
             found = db.execute("DELETE FROM people WHERE id = ?", (person_id,)).rowcount > 0
         _remove(self.clips_dir / str(person_id))
         return found
+
+    # Faces
+
+    def set_face(self, person_id: int, embeddings: np.ndarray) -> None:
+        """Replace someone's face. Raises sqlite3.IntegrityError if they no longer exist."""
+        with self.connect() as db:
+            db.execute("DELETE FROM faces WHERE person_id = ?", (person_id,))
+            db.executemany(
+                "INSERT INTO faces (person_id, embedding) VALUES (?, ?)",
+                [(person_id, row.astype(np.float32).tobytes()) for row in embeddings],
+            )
+
+    def delete_face(self, person_id: int) -> bool:
+        with self.connect() as db:
+            return db.execute("DELETE FROM faces WHERE person_id = ?", (person_id,)).rowcount > 0
+
+    def faces(self) -> dict[int, np.ndarray]:
+        """Everyone's face measurements, by person."""
+        found: dict[int, list] = {}
+        with self.connect() as db:
+            for row in db.execute("SELECT person_id, embedding FROM faces"):
+                vector = np.frombuffer(row["embedding"], np.float32)
+                found.setdefault(row["person_id"], []).append(vector)
+        return {person: np.array(rows) for person, rows in found.items()}
 
     # Activities
 

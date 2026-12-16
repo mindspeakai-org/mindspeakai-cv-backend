@@ -4,7 +4,9 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Literal
 
+import cv2
 import numpy as np
+from cvpipeline.faces import FaceError, FaceReader, identify
 from cvpipeline.landmarks import ClipLandmarks
 from fastapi import FastAPI, HTTPException, Request, UploadFile, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
@@ -94,6 +96,42 @@ def create_app(data_dir: Path = config.DATA_DIR) -> FastAPI:
     def delete_person(person_id: int):
         if not trainer.delete_person(person_id):
             raise HTTPException(404, "Person not found")
+
+    @app.put("/people/{person_id}/face", status_code=204)
+    def enrol_face(person_id: int, images: list[UploadFile]):
+        """Learn a face from several photos. Only measurements are kept, never the photos."""
+        people = {person["id"]: person["name"] for person in store.people()}
+        if person_id not in people:
+            raise HTTPException(404, "Person not found")
+        if len(images) > config.MAX_FACE_IMAGES:
+            raise HTTPException(422, "Too many images")
+        if any((image.size or 0) > config.MAX_IMAGE_BYTES for image in images):
+            raise HTTPException(413, "An image is too large")
+        photos = [
+            cv2.imdecode(np.frombuffer(image.file.read() or b"0", np.uint8), cv2.IMREAD_COLOR)
+            for image in images
+        ]
+        if any(photo is None for photo in photos):
+            raise HTTPException(422, "Could not read an image")
+        try:
+            embeddings = FaceReader().enrol(photos)
+        except FaceError as error:
+            raise HTTPException(422, str(error)) from error
+
+        others = {person: known for person, known in store.faces().items() if person != person_id}
+        matches = [identify(embedding, others) for embedding in embeddings]
+        for person in set(matches) - {None}:
+            if matches.count(person) > len(matches) / 2:
+                raise HTTPException(409, f"This face is already enrolled as {people[person]}")
+        try:
+            store.set_face(person_id, embeddings)
+        except sqlite3.IntegrityError as error:
+            raise HTTPException(404, "Person not found") from error
+
+    @app.delete("/people/{person_id}/face", status_code=204)
+    def delete_face(person_id: int):
+        if not store.delete_face(person_id):
+            raise HTTPException(404, "No face enrolled")
 
     @app.get("/activities")
     def list_activities():
