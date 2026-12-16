@@ -1,3 +1,31 @@
 # backend
 
 API and storage for recording activity clips. Runs the sibling `pipeline` package on each upload.
+
+## Run
+
+Needs [uv](https://docs.astral.sh/uv/), `ffmpeg`, and the `pipeline` repo checked out next to this one.
+
+```sh
+uv sync
+uv run uvicorn demo_api.app:create_app --factory --host 127.0.0.1 --port 8000
+uv run pytest
+```
+
+API docs are at http://127.0.0.1:8000/docs.
+
+## Data and privacy
+
+- Everything is stored in `data/` (change with `DEMO_DATA_DIR`), which git ignores.
+- There is no login. Keep it on `127.0.0.1`; don't expose it to a network as it is.
+- Only the dashboard's address may call the API from a browser (change with `DEMO_ORIGINS`).
+- Adding a person requires consent. Deleting a person deletes their clips, landmarks and records.
+- The original upload is deleted once converted; the H.264 copy is kept for replay.
+
+## How a clip moves through
+
+1. The dashboard creates a **session** (one person, one activity, one sitting) and uploads clips to it.
+2. A single background worker converts each clip, extracts landmarks and checks quality.
+3. Good takes are accepted automatically. Anyone can override that when reviewing.
+
+Sessions matter later: training must hold out whole sessions to measure accuracy honestly.
