@@ -47,6 +47,7 @@ Then open http://127.0.0.1:8000/docs to see every request and try it.
 | `processing.py` | Runs the pipeline on uploaded clips, one at a time |
 | `training.py` | Trains the models and keeps the current ones ready |
 | `live.py` | Live recognition over a WebSocket |
+| `monitor.py` | Watching a camera for people, objects and pets, over a WebSocket |
 | `phone.py` | Serves phones on the same Wi-Fi |
 | `hosted.py`, `accounts.py` | Serves invited people over the internet |
 | `export.py` | Packs the models for a device |
@@ -71,7 +72,8 @@ uv run ruff format .
   and the trained model if it learned from them.
 - Enrolling a face keeps measurements of it, never the photos. `PUT /people/{id}/face` replaces
   them and `DELETE` removes them. They are used for live recognition only, never for training.
-- Live camera frames are processed in memory and never stored.
+- Live camera frames are processed in memory and never stored or logged. That includes
+  `/monitor`, whose detections are sent back and not kept either.
 - The original upload is deleted once converted; the H.264 copy is kept for replay.
 
 ## How a clip moves through
@@ -95,13 +97,32 @@ Sessions matter later: training must hold out whole sessions to measure accuracy
   format is described in `live.py`.
 - The model lives in `data/model/`. Never load a model file from someone else: the format can run code.
 
+## Monitoring
+
+`WS /monitor` finds every person, household object and pet in each camera frame and replies with
+an observation: boxes, labels, confidences, the frame's time and size, and how fast it is going.
+It needs no training or enrolled faces and works with an empty database. The message format is
+described in `monitor.py` and the main repository's PERCEPTION.md.
+
+- Frames are framed as for `/live`. Each must be a JPEG of at most 1920 pixels a side and 4 MB;
+  anything else closes the connection with code 4400.
+- The client sends `{"camera_status": "paused"}`, `"disconnected"` or `"active"` when the camera
+  stops or starts, so a gap in observations is never mistaken for an empty room.
+- One camera is watched at a time. A new connection takes over and the old one is closed with
+  code 4409. If the detector can't load, the connection closes with 1011 and the next one tries
+  again.
+- The detector loads on the first frame and stays loaded. Frames are analysed one at a time, in
+  a worker thread, so the rest of the API keeps answering meanwhile.
+- `GET /monitor` says which detector is used and what is being watched now, with its speed.
+- Like `/live`, it is the owner's alone.
+
 ## On the internet
 
 `demo_api.hosted` runs the same API for invited people only. The main repository has the Docker setup.
 
 - **Signing in** is by one-time link, with no passwords. Only hashes of links and logins are stored.
 - **The owner** can do everything. **A contributor** is one person, and reaches only their own clips,
-  face and details. They can't train, use Live, or choose which clips are used.
+  face and details. They can't train, use Live or Monitor, or choose which clips are used.
 - Every request is refused unless signed in, except `POST /join` and `GET /health`. A new route is
   open to contributors unless it has `dependencies=owner_only`; `tests/test_hosted.py` fails until
   you decide which.

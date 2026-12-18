@@ -26,6 +26,7 @@ from .accounts import (
     new_login,
 )
 from .live import points, run_live
+from .monitor import Monitor, run_monitor
 from .processing import Processor
 from .store import Store, exclusive
 from .training import Trainer
@@ -70,6 +71,7 @@ def create_app(data_dir: Path = config.DATA_DIR, hosted: bool = False) -> FastAP
     store = Store(data_dir)
     processor = Processor(store)
     trainer = Trainer(store, processor, data_dir / "model")
+    monitor = Monitor()
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -338,18 +340,33 @@ def create_app(data_dir: Path = config.DATA_DIR, hosted: bool = False) -> FastAP
             raise HTTPException(409, "Training is already running")
         return trainer.status()
 
-    @app.websocket("/live")
-    async def live(socket: WebSocket):
+    def camera_allowed(socket: WebSocket) -> bool:
         # The check above only covers plain HTTP, and CORS doesn't apply to WebSockets at all.
         origin = socket.headers.get("origin")
         if origin and origin not in config.ORIGINS:
-            await socket.close(1008)
-            return
-        # It recognises anyone in view, and keeps a processor busy.
-        if hosted and not socket.scope["viewer"].is_owner:
+            return False
+        # Cameras see anyone in view and keep a processor busy, so they are the owner's alone.
+        return not hosted or socket.scope["viewer"].is_owner
+
+    @app.websocket("/live")
+    async def live(socket: WebSocket):
+        if not camera_allowed(socket):
             await socket.close(1008)
             return
         await run_live(socket, trainer, store)
+
+    @app.get("/monitor", dependencies=owner_only)
+    def monitor_status():
+        """The detector, and the camera being watched, if any, with how fast it is going."""
+        return monitor.status()
+
+    @app.websocket("/monitor")
+    async def watch(socket: WebSocket):
+        """People, objects and pets in view, frame by frame. The protocol is in monitor.py."""
+        if not camera_allowed(socket):
+            await socket.close(1008)
+            return
+        await run_monitor(socket, monitor)
 
     return app
 

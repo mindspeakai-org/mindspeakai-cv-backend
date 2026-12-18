@@ -23,6 +23,7 @@ from .training import Models, Trainer
 NO_MODEL = 4404
 BAD_FRAME = 4400
 MAX_FRAME_BYTES = 4 * 1024 * 1024
+MAX_FRAME_SIDE = 1920  # pixels; the dashboard sends far smaller
 
 
 async def run_live(socket: WebSocket, trainer: Trainer, store: Store) -> None:
@@ -36,7 +37,7 @@ async def run_live(socket: WebSocket, trainer: Trainer, store: Store) -> None:
         last = -1
         while True:
             message = await socket.receive_bytes()
-            parsed = _parse(message)
+            parsed = parse_frame(message)
             if parsed is None:
                 await socket.close(BAD_FRAME, "Could not read that frame")
                 return
@@ -55,14 +56,51 @@ async def run_live(socket: WebSocket, trainer: Trainer, store: Store) -> None:
         await to_thread.run_sync(session.close)
 
 
-def _parse(message: bytes) -> tuple[int, np.ndarray] | None:
+def parse_frame(message: bytes) -> tuple[int, np.ndarray] | None:
+    """A frame's time and image, or None if it isn't a reasonable JPEG with a time."""
     if not 8 < len(message) <= MAX_FRAME_BYTES:
         return None
     (time_ms,) = struct.unpack("<d", message[:8])
     if not 0 <= time_ms < 2**52:  # also rejects NaN
         return None
+    size = jpeg_size(message[8:])
+    # A small file can claim a huge image: check before decoding it. A height of 0 would be given
+    # later in the file, unchecked.
+    if size is None or not (0 < min(size) and max(size) <= MAX_FRAME_SIDE):
+        return None
     image = cv2.imdecode(np.frombuffer(message, np.uint8, offset=8), cv2.IMREAD_COLOR)
     return None if image is None else (round(time_ms), image)
+
+
+def jpeg_size(data: bytes) -> tuple[int, int] | None:
+    """A JPEG's width and height from its header, or None if it isn't a JPEG.
+
+    Reads the markers as the decoder does, so that a file can't show this a different size.
+    """
+    if data[:2] != b"\xff\xd8":
+        return None
+    at = 2
+    while at + 4 <= len(data):
+        if data[at] != 0xFF:
+            return None
+        marker = data[at + 1]
+        if marker == 0xFF:  # padding
+            at += 1
+            continue
+        if marker == 0x01 or 0xD0 <= marker <= 0xD7:  # markers with nothing after them
+            at += 2
+            continue
+        if marker in (0xD8, 0xD9):  # a second start, or the end, before any image
+            return None
+        (length,) = struct.unpack(">H", data[at + 2 : at + 4])
+        # Start of frame, in any of its kinds; C4, C8 and CC are other things.
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            if at + 9 > len(data):
+                return None
+            height, width = struct.unpack(">HH", data[at + 5 : at + 9])
+            return width, height
+        at += 2 + length
+    return None
 
 
 def _recognise(
