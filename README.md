@@ -48,6 +48,7 @@ Then open http://127.0.0.1:8000/docs to see every request and try it.
 | `training.py` | Trains the models and keeps the current ones ready |
 | `live.py` | Live recognition over a WebSocket |
 | `monitor.py` | Watching a camera for people, objects and pets, over a WebSocket |
+| `history.py` | What monitoring keeps: sessions, segments, posture and room intervals, events |
 | `phone.py` | Serves phones on the same Wi-Fi |
 | `hosted.py`, `accounts.py` | Serves invited people over the internet |
 | `export.py` | Packs the models for a device |
@@ -73,7 +74,8 @@ uv run ruff format .
 - Enrolling a face keeps measurements of it, never the photos. `PUT /people/{id}/face` replaces
   them and `DELETE` removes them. They are used for live recognition only, never for training.
 - Live camera frames are processed in memory and never stored or logged. That includes
-  `/monitor`, whose detections are sent back and not kept either.
+  `/monitor`. What monitoring keeps is times, postures and events, never pictures, faces or body
+  points. It is deleted after 30 days, with the person it was given to, or on request.
 - The original upload is deleted once converted; the H.264 copy is kept for replay.
 
 ## How a clip moves through
@@ -115,6 +117,22 @@ described in `monitor.py` and the main repository's PERCEPTION.md.
   a worker thread, so the rest of the API keeps answering meanwhile.
 - `GET /monitor` says which detector is used and what is being watched now, with its speed.
 - Like `/live`, it is the owner's alone.
+
+Each observation also follows the people in view: a track number, posture and how long it has
+lasted, who they are when their enrolled face or the owner says so, and the room's state. A
+connection is one monitoring **session**, kept in the database as segments (stretches of one
+person), posture and room intervals, and events. Sessions from a video file are marked `video` and
+never count towards the household's days. Routes, all owner only:
+
+- `GET /monitor/sessions`, `GET` and `DELETE /monitor/sessions/{id}`, `DELETE /monitor/history`.
+- `PUT /monitor/segments/{id}/person` names a segment, corrects or clears it. One person can't be
+  two segments of the same camera at the same time (409).
+- `GET /monitor/summary?date=&tz=`: a local day's seconds in each posture for each person, and the
+  room's time in each state.
+- `GET`, `PUT`, `DELETE /monitor/doorway`: an experimental doorway, for entry and exit events.
+
+`scripts/monitor_soak.py` watches a recording through a running server for as long as you like
+and checks what it kept. The main repository's HUMAN_INTELLIGENCE.md has the details.
 
 ## On the internet
 

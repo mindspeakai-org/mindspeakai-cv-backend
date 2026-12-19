@@ -24,12 +24,12 @@ def frame(time_ms=NOW, width=320, height=240, value=0):
 class Fake:
     """A detector that always finds a person with a cup, a couch, a dog and a car."""
 
-    model, input_size = "fake", 416
+    model, input_size, min_confidence = "fake", 416, 0.35
 
     def __init__(self):
         self.calls = 0
 
-    def detect(self, bgr):
+    def detect(self, bgr, weak_people=None):
         self.calls += 1
         return [
             Detection(0, "person", (10, 20, 110, 230), 0.91),
@@ -43,7 +43,11 @@ class Fake:
 @pytest.fixture
 def fake(monkeypatch):
     detector = Fake()
-    monkeypatch.setattr(app_module, "Monitor", lambda: Monitor(load=lambda: detector))
+    monkeypatch.setattr(
+        app_module,
+        "Monitor",
+        lambda **kw: Monitor(load=lambda: detector, human=lambda: (None, None), **kw),
+    )
     return detector
 
 
@@ -190,7 +194,7 @@ def test_a_detector_that_fails_to_load(tmp_path, monkeypatch):
         attempts.append(1)
         raise DetectorError("no network")
 
-    monkeypatch.setattr(app_module, "Monitor", lambda: Monitor(load=broken))
+    monkeypatch.setattr(app_module, "Monitor", lambda **kw: Monitor(load=broken, **kw))
     with TestClient(create_app(tmp_path)) as client:
         for _ in range(2):  # tried again each time, not given up on
             with client.websocket_connect("/monitor") as socket:
