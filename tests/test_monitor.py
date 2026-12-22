@@ -24,7 +24,7 @@ def frame(time_ms=NOW, width=320, height=240, value=0):
 class Fake:
     """A detector that always finds a person with a cup, a couch, a dog and a car."""
 
-    model, input_size, min_confidence = "fake", 416, 0.35
+    model, input_size, min_confidence, weak_people = "fake", 416, 0.35, 0.1
 
     def __init__(self):
         self.calls = 0
@@ -46,7 +46,7 @@ def fake(monkeypatch):
     monkeypatch.setattr(
         app_module,
         "Monitor",
-        lambda **kw: Monitor(load=lambda: detector, human=lambda: (None, None), **kw),
+        lambda **kw: Monitor(load=lambda: detector, human=lambda: (None, None, {}), **kw),
     )
     return detector
 
@@ -93,7 +93,12 @@ def test_a_monitoring_session(client, fake):
 
     status = client.get("/monitor").json()
     assert status["watching"] is None
-    assert status["detector"] == {"model": "fake", "input_size": 416, "loaded": True}
+    assert status["detector"] == {
+        "model": "fake",
+        "input_size": 416,
+        "loaded": True,
+        "schedule": "always",
+    }
 
     # Coming back starts a fresh session with the same detector.
     with client.websocket_connect("/monitor?camera_id=living_room") as socket:
@@ -225,3 +230,19 @@ def test_the_real_detector_without_any_training(tmp_path):
                 assert seen["people"] == seen["objects"] == seen["pets"] == []
                 assert (seen["frame_width"], seen["frame_height"]) == (640, 360)
         assert client.get("/monitor").json()["detector"]["loaded"] is True
+
+
+def test_a_reader_that_fails_to_load_says_why(monkeypatch):
+    from cvpipeline.gles import HELP, MissingLibrary
+
+    from demo_api import monitor as monitor_module
+
+    def missing(**_):
+        raise MissingLibrary(HELP)
+
+    monkeypatch.setattr(monitor_module, "PoseEstimator", missing)
+    monkeypatch.setattr(monitor_module, "FaceReader", lambda: "faces")
+    pose, faces, problems = monitor_module.load_human()
+    assert (pose, faces) == (None, "faces")
+    assert problems == {"pose": HELP}
+    assert "cvdoctor --fetch-gles" in problems["pose"]

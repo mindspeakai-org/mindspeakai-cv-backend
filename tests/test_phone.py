@@ -3,8 +3,15 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from demo_api import config
+from demo_api import phone as phone_module
 from demo_api.app import create_app
-from demo_api.phone import MAX_WRONG, certificate, create_phone_app
+from demo_api.phone import (
+    MAX_WRONG,
+    behind_windows,
+    certificate,
+    create_phone_app,
+    windows_steps,
+)
 
 ORIGIN = "https://192.168.1.5:8443"
 LIVE = "wss://192.168.1.5:8443/api/live"
@@ -89,3 +96,14 @@ def test_two_servers_cannot_share_data(tmp_path):
             pass
     with TestClient(create_app(tmp_path)):
         pass
+
+
+def test_inside_windows_it_says_how_to_let_phones_in(monkeypatch):
+    """There, this program's own address is one that phones can't reach."""
+    monkeypatch.setattr(phone_module.platform, "release", lambda: "6.6-microsoft-standard-WSL2")
+    assert behind_windows("172.31.86.94")
+    assert not behind_windows("192.168.1.2")  # sharing the computer's own network
+    steps = windows_steps("172.31.86.94", 8443)
+    assert "connectaddress=172.31.86.94" in steps and "--address" in steps
+    monkeypatch.setattr(phone_module.platform, "release", lambda: "6.8.0-generic")
+    assert not behind_windows("172.31.86.94")

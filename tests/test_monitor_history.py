@@ -44,7 +44,7 @@ SITTING = {  # a side view, as fractions of the box
 class People:
     """A detector that finds whoever the test says is there."""
 
-    model, input_size, min_confidence = "fake", 416, 0.35
+    model, input_size, min_confidence, weak_people = "fake", 416, 0.35, 0.1
 
     def __init__(self):
         self.boxes = [LEFT]
@@ -68,6 +68,10 @@ class Poses:
         self.released.append(key)
 
 
+# What is said of a face nobody has seen
+UNSEEN = {"confidence": None, "alike": None, "face_seen": None, "likely": None}
+
+
 class Faces:
     """Shows, at the top of each box in `showing`, the face of the person given."""
 
@@ -81,8 +85,19 @@ class Faces:
             found.append(Face(np.array([nose_x - 15, y1, 30, 30], np.float32), np.array([who])))
         return found
 
+    def find_in(self, image, box, least):
+        return self.find(image)
+
     def embed(self, image, face):
         return np.eye(128, dtype=np.float32)[int(face.raw[0])]
+
+    def face_in(self, image, box):
+        """Whether one of the faces shown is inside the box."""
+        for face in self.find(image):
+            x, y = face.box[0] + face.box[2] / 2, face.box[1] + face.box[3] / 2
+            if box[0] <= x <= box[2] and box[1] <= y <= box[3]:
+                return 0.9
+        return 0.0
 
 
 @pytest.fixture
@@ -90,7 +105,7 @@ def parts(monkeypatch):
     detector, poses, faces = People(), Poses(), Faces()
 
     def make(**kw):
-        return Monitor(load=lambda: detector, human=lambda: (poses, faces), **kw)
+        return Monitor(load=lambda: detector, human=lambda: (poses, faces, {}), **kw)
 
     monkeypatch.setattr(app_module, "Monitor", make)
     return detector, poses, faces
@@ -148,16 +163,22 @@ def test_people_are_followed_live(client):
             "source": None,
             "status": "unidentified",
             "name": None,
+            **UNSEEN,
         }
         assert track["posture"]["state"] == "sitting" and track["posture"]["seconds"] > 2
-        assert track["pose"] == {"available": True}  # no points unless asked for
+        assert "points" not in track["pose"] and track["pose"]["available"]  # unless asked for
         assert {"tracking_ms", "pose_ms", "face_ms", "poses", "faces"} <= set(seen["metrics"])
         watching = client.get("/monitor").json()["watching"]
         assert watching["session_id"] == seen["session_id"]
         assert watching["room"]["occupancy"] == "occupied" and len(watching["tracks"]) == 1
     status = client.get("/monitor").json()
     assert status["watching"] is None
-    assert status["human"] == {"pose": "loaded", "faces": "loaded"}
+    assert status["human"] == {
+        "pose": "loaded",
+        "faces": "loaded",
+        "problems": {},
+        "posture": "learned",
+    }
 
 
 def test_skeletons_only_when_asked_for(client):
@@ -195,7 +216,7 @@ def test_watching_begins_after_the_models_have_loaded(tmp_path, parts, monkeypat
 
     def slowly():
         time.sleep(0.05)
-        return poses, faces
+        return poses, faces, {}
 
     monkeypatch.setattr(monitor_module, "SLOW_LOAD", 0.01)
     monkeypatch.setattr(
@@ -323,6 +344,7 @@ def test_naming_correcting_and_clearing(client, tmp_path):
             "source": "manual",
             "status": "assigned",
             "name": "Sam",
+            **UNSEEN,
         }
         live = summary(client)  # counts what is going on, before it is saved
         assert seconds(live, sam) > 2.5 and seconds(live, None) == 0
@@ -414,6 +436,53 @@ def test_faces_name_people_and_names_are_sent(client, parts, tmp_path):
     # Events about a named segment are about that person.
     sitting = next(e for e in events if e["kind"] == "posture_changed")
     assert sitting["name"] == "Sam"
+
+
+def test_someone_is_remembered_when_they_leave_and_come_back(client, parts, tmp_path):
+    detector, _, faces = parts
+    sam = add_person(client, "Sam")
+    Store(tmp_path).set_face(sam, np.eye(128, dtype=np.float32)[[sam, sam]])
+    alex = add_person(client, "Alex")  # reads the faces again
+    assert client.get("/monitor/presence").json() is None
+    faces.showing = {LEFT: sam}
+    with client.websocket_connect("/monitor") as socket:
+        play(socket, 0, 6)
+        here = client.get("/monitor/presence").json()
+        [person] = here["people"]
+        assert person["name"] == "Sam" and person["ended"] is None and person["at_start"]
+        assert person["posture"]["state"] == "sitting" and person["seconds"] == 5.9
+        assert here["unidentified"] == 0
+        boxes, detector.boxes = detector.boxes, []
+        faces.showing = {}
+        play(socket, 6, 8)
+        [person] = client.get("/monitor/presence").json()["people"]
+        assert person["ended"] == "left" and person["posture"] is None
+        detector.boxes, faces.showing = boxes, {LEFT: sam}
+        play(socket, 14, 4)
+        now = client.get("/monitor/presence").json()
+        assert [(m["kind"], m["name"], m["at"] - NOW) for m in now["movements"]] == [
+            ("arrived", "Sam", 0),
+            ("left", "Sam", 5900),
+            ("arrived", "Sam", 14_000),
+        ]
+        assert now["people"][0]["visits"] == 2
+        memory = client.get(f"/people/{sam}/memory").json()  # while it is still going on
+        assert memory["first_seen"] == NOW and memory["last_seen"] == NOW + 17_900
+        assert 8 < memory["seconds"]["sitting"] <= 9.8
+    after = client.get(f"/people/{sam}/memory").json()
+    [session] = after["sessions"]
+    assert [v["ended"] for v in session["visits"]] == ["left", "not_watched"]
+    assert after["visits"] == 2 and after["observed_seconds"] == session["observed_seconds"]
+    assert client.get(f"/people/{sam}/memory?source=video").json()["sessions"] == []
+    assert client.get(f"/people/{alex}/memory").json()["first_seen"] is None
+    assert client.get("/monitor/presence").json() is None
+    # Correcting who it was moves the visit to them
+    last = only_session(client)["segments"][-1]
+    client.put(f"/monitor/segments/{last['id']}/person", json={"person_id": alex})
+    assert client.get(f"/people/{sam}/memory").json()["visits"] == 1
+    assert client.get(f"/people/{alex}/memory").json()["visits"] == 1
+    assert client.delete(f"/people/{sam}").status_code == 204
+    assert client.get(f"/people/{sam}/memory").status_code == 404
 
 
 def test_deleting_someone_deletes_their_history(client, parts, tmp_path):
