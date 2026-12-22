@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from cvpipeline.extract import extract
 from cvpipeline.quality import check
-from cvpipeline.video import VideoError, transcode
+from cvpipeline.video import Interrupted, VideoError, transcode
 
 from .store import Store
 
@@ -41,6 +41,8 @@ class Processor:
             quality = check(landmarks, needs_hands=clip["kind"] == "action")
             self.store.finish_clip(clip_id, quality.to_dict())
             (folder / "upload").unlink()
+        except Interrupted:
+            log.info("Clip %s will be converted at the next start", clip_id)
         except Exception as error:
             if self.store.clip(clip_id) is not None:
                 log.exception("Clip %s failed", clip_id)

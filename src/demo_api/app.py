@@ -1,14 +1,24 @@
+import logging
 import shutil
 import sqlite3
 from contextlib import asynccontextmanager
 from datetime import date, datetime
 from pathlib import Path
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import cv2
 import numpy as np
-from cvpipeline.faces import FaceError, FaceReader, identify
+from cvpipeline.faces import (
+    MATCH,
+    VIEWS,
+    FaceError,
+    FaceReader,
+    average,
+    identify,
+    similarity,
+)
 from cvpipeline.landmarks import ClipLandmarks
 from fastapi import (
     Depends,
@@ -25,7 +35,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field, StringConstraints, model_validator
 
-from . import config
+from . import config, diagnostics
 from .accounts import (
     COOKIE,
     LOGIN_SECONDS,
@@ -38,6 +48,7 @@ from .accounts import (
     new_login,
 )
 from .history import Conflict, History, PersonNotFound
+from .household import HouseholdStore, build_household_router
 from .live import points, run_live
 from .monitor import CAMERA_ID, Monitor, run_monitor
 from .processing import Processor
@@ -115,14 +126,18 @@ def create_app(data_dir: Path = config.DATA_DIR, hosted: bool = False) -> FastAP
     processor = Processor(store)
     trainer = Trainer(store, processor, data_dir / "model")
     history = History(store)
+    household = HouseholdStore(store, data_dir)
     monitor = Monitor(history=history)
+    logging.getLogger().addHandler(diagnostics.errors)  # adding it again changes nothing
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         with exclusive(data_dir):
             history.start()
+            household.start()
             processor.start()
             yield
+            household.stop()
             processor.stop()
 
     docs = {"docs_url": None, "redoc_url": None, "openapi_url": None} if hosted else {}
@@ -146,7 +161,12 @@ def create_app(data_dir: Path = config.DATA_DIR, hosted: bool = False) -> FastAP
 
     @app.middleware("http")
     async def block_other_sites(request: Request, call_next):
-        """CORS stops other websites reading replies, but not sending uploads or deletes."""
+        """CORS stops other websites reading replies, but not sending uploads or deletes, nor a
+        website whose own name was pointed at this computer after its page loaded."""
+        if not hosted:
+            own = config.OWN_HOSTS | {urlsplit(site).hostname for site in config.ORIGINS}
+            if request.url.hostname not in own:
+                return JSONResponse({"detail": "Address not allowed"}, status_code=403)
         origin = request.headers.get("origin")
         if origin and origin not in config.ORIGINS:
             return JSONResponse({"detail": "Origin not allowed"}, status_code=403)
@@ -216,6 +236,11 @@ def create_app(data_dir: Path = config.DATA_DIR, hosted: bool = False) -> FastAP
             except sqlite3.IntegrityError as error:
                 raise HTTPException(404, "Person not found") from error
 
+    @app.get("/diagnostics", dependencies=owner_only)
+    def diagnostic_report():
+        """How this installation is doing, with nothing private in it, to send for help."""
+        return diagnostics.report(store, monitor, household)
+
     @app.get("/people")
     def list_people(viewer: CurrentViewer):
         return [person for person in store.people() if viewer.may_see(person["id"])]
@@ -231,14 +256,25 @@ def create_app(data_dir: Path = config.DATA_DIR, hosted: bool = False) -> FastAP
 
     @app.delete("/people/{person_id}", status_code=204)
     def delete_person(person_id: int, viewer: CurrentViewer):
-        """Everything about them goes, their monitoring history too."""
+        """Everything about them goes: monitoring history, clips, and household footage of them."""
         check_person(person_id, viewer)
-        if not monitor.forget(person_id, lambda: trainer.delete_person(person_id)):
+        name = next((p["name"] for p in store.people() if p["id"] == person_id), None)
+        if name is None:
             raise HTTPException(404, "Person not found")
+        household.delete_person(name)  # first: if it is cut short they are still listed, to retry
+        monitor.forget(person_id, lambda: trainer.delete_person(person_id))
+        household.delete_person(name)  # and what was being added meanwhile
 
-    @app.put("/people/{person_id}/face", status_code=204)
-    def enrol_face(person_id: int, images: list[UploadFile], viewer: CurrentViewer):
-        """Learn a face from several photos. Only measurements are kept, never the photos."""
+    @app.put("/people/{person_id}/face")
+    def enrol_face(
+        person_id: int, images: list[UploadFile], viewer: CurrentViewer, add: bool = False
+    ):
+        """Learn a face from several photos, in place of what was known or (`add`) as well as it.
+
+        Only measurements are kept, never the photos. Returns how many are now kept, and how
+        many of these photos showed the face from the `front`, and turned to their `left` and
+        `right`.
+        """
         check_person(person_id, viewer)
         people = {person["id"]: person["name"] for person in store.people()}
         if person_id not in people:
@@ -254,22 +290,36 @@ def create_app(data_dir: Path = config.DATA_DIR, hosted: bool = False) -> FastAP
         if any(photo is None for photo in photos):
             raise HTTPException(422, "Could not read an image")
         try:
-            embeddings = FaceReader().enrol(photos)
+            embeddings, views = FaceReader().enrol(photos)
         except FaceError as error:
             raise HTTPException(422, str(error)) from error
 
-        others = {person: known for person, known in store.faces().items() if person != person_id}
+        others = store.faces()
+        known = others.pop(person_id, None)
         matches = [identify(embedding, others) for embedding in embeddings]
         for person in set(matches) - {None}:
             if matches.count(person) > len(matches) / 2:
                 who = f"as {people[person]}" if viewer.is_owner else "by someone else"
                 raise HTTPException(409, f"This face is already enrolled {who}")
+        if add and known is not None and similarity(average([*embeddings]), known) < MATCH:
+            name = people[person_id] if viewer.is_owner else "the face enrolled before"
+            raise HTTPException(409, f"This doesn't look like {name}. Nothing was added")
         try:
-            store.set_face(person_id, embeddings)
+            keep = config.MAX_FACE_SAMPLES - len(embeddings) if add else 0
+            samples = store.set_face(person_id, embeddings, keep)
         except sqlite3.IntegrityError as error:
             raise HTTPException(404, "Person not found") from error
         finally:
             monitor.people_changed()
+        return {"samples": samples, "views": {view: views.count(view) for view in VIEWS}}
+
+    @app.get("/people/{person_id}/memory", dependencies=owner_only)
+    def person_memory(person_id: int, source: Literal["camera", "video"] = "camera"):
+        """When someone was seen, for how long, doing what, over the history kept."""
+        found = history.memory(person_id, source, monitor.ongoing(source))
+        if found is None:
+            raise HTTPException(404, "Person not found")
+        return found
 
     @app.delete("/people/{person_id}/face", status_code=204)
     def delete_face(person_id: int, viewer: CurrentViewer):
@@ -323,7 +373,7 @@ def create_app(data_dir: Path = config.DATA_DIR, hosted: bool = False) -> FastAP
         )
         if video.size > largest:
             raise HTTPException(413, "The recording is too large")
-        if hosted and shutil.disk_usage(data_dir).free < config.MIN_FREE_BYTES:
+        if hosted and config.free_bytes(data_dir) < config.MIN_FREE_BYTES:
             raise HTTPException(507, "The server is full. Tell the organiser")
         if not viewer.is_owner and store.count_clips(viewer.person_id) >= config.MAX_CLIPS_EACH:
             raise HTTPException(429, f"You can keep up to {config.MAX_CLIPS_EACH} clips")
@@ -475,6 +525,11 @@ def create_app(data_dir: Path = config.DATA_DIR, hosted: bool = False) -> FastAP
             raise HTTPException(422, "No history from that day")
         return history.summary(day or datetime.now(zone).date(), zone, monitor.ongoing())
 
+    @app.get("/monitor/presence", dependencies=owner_only)
+    def monitor_presence():
+        """Who is here now and who came and went, or null while nothing is being watched."""
+        return monitor.presence()
+
     @app.get("/monitor/doorway", dependencies=owner_only)
     def get_doorway(camera_id: Annotated[str, Query(pattern=CAMERA)]):
         box = history.doorway(camera_id)
@@ -496,6 +551,8 @@ def create_app(data_dir: Path = config.DATA_DIR, hosted: bool = False) -> FastAP
             await socket.close(1008)
             return
         await run_monitor(socket, monitor)
+
+    app.include_router(build_household_router(household, monitor, owner_only))
 
     return app
 

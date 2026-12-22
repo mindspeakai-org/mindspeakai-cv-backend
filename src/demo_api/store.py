@@ -14,6 +14,11 @@ from pathlib import Path
 
 import numpy as np
 
+# The layout of the whole database, history's and household's tables included. Raise it when one
+# changes in a way older versions of this program can't read. Databases from before it was kept
+# say 0, and are upgraded where they are opened.
+SCHEMA_VERSION = 1
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS people (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -103,7 +108,15 @@ class Store:
         self.clips_dir.mkdir(parents=True, exist_ok=True)
         data_dir.chmod(0o700)
         with self.connect() as db:
+            found = db.execute("PRAGMA user_version").fetchone()[0]
+            if found > SCHEMA_VERSION:
+                raise RuntimeError(
+                    f"This data was saved by a newer version (database {found}, this version reads"
+                    f" up to {SCHEMA_VERSION}). Update the program, or set DEMO_DATA_DIR to another"
+                    " folder. Nothing was changed"
+                )
             db.executescript(SCHEMA)
+            db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             columns = {row["name"] for row in db.execute("PRAGMA table_info(sessions)")}
             if "copying_id" not in columns:  # created before copying could be recorded
                 db.execute(
@@ -202,14 +215,23 @@ class Store:
 
     # Faces
 
-    def set_face(self, person_id: int, embeddings: np.ndarray) -> None:
-        """Replace someone's face. Raises sqlite3.IntegrityError if they no longer exist."""
+    def set_face(self, person_id: int, embeddings: np.ndarray, keep: int = 0) -> int:
+        """Replace someone's face, but for the latest `keep` measurements. Returns how many now.
+
+        Raises sqlite3.IntegrityError if they no longer exist.
+        """
         with self.connect() as db:
-            db.execute("DELETE FROM faces WHERE person_id = ?", (person_id,))
+            db.execute(
+                "DELETE FROM faces WHERE person_id = ? AND rowid NOT IN"
+                " (SELECT rowid FROM faces WHERE person_id = ? ORDER BY rowid DESC LIMIT ?)",
+                (person_id, person_id, keep),
+            )
             db.executemany(
                 "INSERT INTO faces (person_id, embedding) VALUES (?, ?)",
                 [(person_id, row.astype(np.float32).tobytes()) for row in embeddings],
             )
+            rows = db.execute("SELECT COUNT(*) FROM faces WHERE person_id = ?", (person_id,))
+            return rows.fetchone()[0]
 
     def delete_face(self, person_id: int) -> bool:
         with self.connect() as db:

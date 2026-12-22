@@ -17,7 +17,7 @@ repository, which this one imports.
 
 ## Run it
 
-The easiest way is `./dev.sh` in the main repository, which has everything in the right place.
+The easiest way is `./start.sh` in the main repository, which has everything in the right place.
 
 To run only the API you need [uv](https://docs.astral.sh/uv/) (it installs Python for you) and
 [ffmpeg](https://ffmpeg.org), on macOS or Linux. The pipeline must be beside this folder and be
@@ -49,6 +49,7 @@ Then open http://127.0.0.1:8000/docs to see every request and try it.
 | `live.py` | Live recognition over a WebSocket |
 | `monitor.py` | Watching a camera for people, objects and pets, over a WebSocket |
 | `history.py` | What monitoring keeps: sessions, segments, posture and room intervals, events |
+| `visits.py` | When each person arrived and left, worked out from the history |
 | `phone.py` | Serves phones on the same Wi-Fi |
 | `hosted.py`, `accounts.py` | Serves invited people over the internet |
 | `export.py` | Packs the models for a device |
@@ -129,6 +130,8 @@ never count towards the household's days. Routes, all owner only:
   two segments of the same camera at the same time (409).
 - `GET /monitor/summary?date=&tz=`: a local day's seconds in each posture for each person, and the
   room's time in each state.
+- `GET /monitor/presence`: who is here now, and who came and went.
+- `GET /people/{id}/memory?source=camera|video`: when someone was seen, and for how long doing what.
 - `GET`, `PUT`, `DELETE /monitor/doorway`: an experimental doorway, for entry and exit events.
 
 `scripts/monitor_soak.py` watches a recording through a running server for as long as you like
@@ -150,7 +153,7 @@ and checks what it kept. The main repository's HUMAN_INTELLIGENCE.md has the det
 ## Phones
 
 `demo_api.phone` serves the exported dashboard and the API to phones on the same Wi-Fi. Start it
-with `phone.sh` in the main repository, which builds the dashboard first.
+with `./start.sh --phone` in the main repository, which builds the dashboard first.
 
 - **HTTPS**, because browsers only allow the camera there. The certificate is self-signed, made for
   this computer's address and kept in `data/phone/`.

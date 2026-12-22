@@ -28,6 +28,7 @@ video that jumps back (sought or started again).
 
 import json
 import logging
+import os
 import re
 import sqlite3
 import time
@@ -39,6 +40,7 @@ from threading import Lock
 import anyio
 import numpy as np
 from anyio import to_thread
+from cvpipeline import room as rooms
 from cvpipeline.faces import FaceReader
 from cvpipeline.pose import PoseEstimator
 from cvpipeline.room import Doorway, Room, Segment, Update
@@ -46,7 +48,9 @@ from cvpipeline.scene import (
     CAMERA_STATUSES,
     DEFAULT_DETECTOR,
     DETECTORS,
+    SCHEDULES,
     DetectorError,
+    DetectorScheduler,
     Observation,
     Scene,
     SceneDetector,
@@ -91,16 +95,17 @@ class Watch:
     pending: list = field(default_factory=list)  # records the database didn't take yet
 
 
-def load_human() -> tuple[PoseEstimator | None, FaceReader | None]:
-    """The pose and face readers, or None for one that can't be loaded."""
-    found = []
-    for name, load in (("pose", lambda: PoseEstimator(warm=1)), ("face", FaceReader)):
+def load_human() -> tuple[PoseEstimator | None, FaceReader | None, dict[str, str]]:
+    """The pose and face readers, or None for one that can't be loaded, and why, by reader."""
+    found, problems = [], {}
+    for name, load in (("pose", lambda: PoseEstimator(warm=1)), ("faces", FaceReader)):
         try:
             found.append(load())
-        except Exception:  # a missing model or library: monitoring carries on without it
+        except Exception as error:  # a missing model or library: monitoring carries on
             log.exception("Could not load the %s reader; monitoring continues without it", name)
             found.append(None)
-    return found[0], found[1]
+            problems[name] = str(error) or type(error).__name__
+    return found[0], found[1], problems
 
 
 class Monitor:
@@ -119,6 +124,7 @@ class Monitor:
         self._pose: PoseEstimator | None = None
         self._faces: FaceReader | None = None
         self._human = "not_loaded"  # "loaded" once tried; what loaded is in _pose and _faces
+        self._problems: dict[str, str] = {}  # why a reader couldn't be loaded, by reader
         self._gallery: dict | None = None  # enrolled faces, read again after a change
         self._names: dict[int, str] | None = None
         # One frame or change at a time: the models and the room can't share themselves.
@@ -153,13 +159,24 @@ class Monitor:
             started = time.monotonic()
             if self._detector is None:
                 self._detector = self._load()
+                if hasattr(self._detector, "warm_up"):
+                    self._detector.warm_up(1)
             if self._human == "not_loaded":
-                self._pose, self._faces = self._load_human()
+                self._pose, self._faces, self._problems = self._load_human()
                 self._human = "loaded"
             waited = time.monotonic() - started
             if watch.scene is None:
-                watch.scene = Scene(self._detector, watch.camera_id, watch.source)
-            observation = watch.scene.observe(image, time_ms)
+                mode = os.environ.get("MONITOR_DETECTOR_SCHEDULE", "always")
+                if mode not in SCHEDULES:
+                    mode = "always"
+                watch.scene = Scene(
+                    self._detector,
+                    watch.camera_id,
+                    watch.source,
+                    scheduler=DetectorScheduler(mode),
+                )
+            hints = watch.room.scheduler_hints() if watch.room is not None else None
+            observation = watch.scene.observe(image, time_ms, hints=hints)
             if watch.room is None and waited > SLOW_LOAD:
                 return observation, observation.to_dict()
             room = watch.room
@@ -253,14 +270,41 @@ class Monitor:
         with self._lock:
             return self.history.delete_all(keep=self.live_sessions())
 
-    def ongoing(self) -> dict | None:
-        """What the camera being watched is in the middle of, for today's totals."""
+    def ongoing(self, source: str = "camera") -> dict | None:
+        """What the camera (or video) being watched is in the middle of, for totals."""
         with self._lock:
             watch = self.watch
-            if watch is None or watch.room is None or watch.source != "camera":
+            if watch is None or watch.room is None or watch.source != source:
                 return None
             postures, room = watch.room.ongoing()
-            return {"postures": postures, "room": room}
+            return {
+                "postures": postures,
+                "room": room,
+                "session": watch.room.session_id,
+                "at": watch.room.last_ms,
+            }
+
+    def presence(self) -> dict | None:
+        """Who is here, who probably is, and who came and went, in the session being watched."""
+        with self._lock:
+            watch = self.watch
+            if watch is None or watch.view is None or self.history is None:
+                return None
+            found = self.history.presence(watch.room.session_id, watch.room.last_ms)
+            tracks = watch.view["tracks"]
+            now = {t["identity"]["person_id"]: t for t in tracks}
+            likely = {
+                t["identity"]["likely"]["person_id"] for t in tracks if t["identity"]["likely"]
+            }
+            for person in found["people"]:
+                track = now.get(person["person_id"])
+                person["posture"] = track["posture"] if track else None
+                person["likely"] = track is None and person["person_id"] in likely
+            found["unidentified"] = sum(
+                t["identity"]["person_id"] is None and t["identity"]["likely"] is None
+                for t in tracks
+            )
+            return found | {"source": watch.source}
 
     def status(self) -> dict:
         detector = self._detector
@@ -273,10 +317,14 @@ class Monitor:
                 "model": detector.model if detector else DEFAULT_DETECTOR,
                 "input_size": detector.input_size if detector else DETECTORS[DEFAULT_DETECTOR],
                 "loaded": detector is not None,
+                "schedule": os.environ.get("MONITOR_DETECTOR_SCHEDULE", "always"),
             },
             "human": {
                 "pose": _state(loaded, self._pose),
                 "faces": _state(loaded, self._faces),
+                "problems": dict(self._problems),
+                # How postures are read: the rules, then the learned model where they can't tell
+                "posture": "learned" if rooms.POSTURE_MODEL else "rules",
             },
             "watching": None
             if watch is None
@@ -383,6 +431,8 @@ class Monitor:
         for track in view["tracks"]:
             identity = track["identity"]
             identity["name"] = names.get(identity["person_id"])
+            if identity["likely"] is not None:
+                identity["likely"]["name"] = names.get(identity["likely"]["person_id"])
             current[track["segment_id"]] = identity["person_id"]
         for event in view["events"]:
             if event["person_id"] is None and not event["kind"].startswith("identity"):
@@ -446,7 +496,11 @@ async def _serve(socket: WebSocket, monitor: Monitor, watch: Watch) -> tuple[int
             observation, reply = await to_thread.run_sync(monitor.observe, watch, image, time_ms)
         except DetectorError:
             log.exception("Could not load the detector")
-            return UNAVAILABLE, "Could not load the detector. See the backend log"
+            # A browser is told no more than 123 bytes of this
+            return UNAVAILABLE, (
+                "Could not load the detector. Stop the program and run ./start.sh again:"
+                " it checks the models"
+            )
         watch.camera_status = "active"
         watch.last, watch.last_at = observation, _now_ms()
         watch.frames += 1

@@ -3,7 +3,7 @@
   LD_LIBRARY_PATH=... uv run python scripts/monitor_scenarios.py FOOTAGE --out scenarios.json
 
 FOOTAGE is the folder holding the earlier research's videos (`videos/caviar`, ...). Each scenario
-plays a video through `WS /monitor` exactly as the Monitor page plays a camera (640-pixel JPEGs,
+plays a video through `WS /monitor` exactly as the Monitor page plays a camera (1280-pixel JPEGs,
 one at a time, 10 a second, timed by the video and starting at 09:00 UTC on the day below), with
 the backend's own detector, pose and face models, into a fresh data folder that is deleted
 afterwards. Nothing is enrolled, so nobody is named by a face. It prints, and writes to --out,
@@ -27,6 +27,12 @@ D  Interruption: a person stands, then sits from 11.1 s (Mixkit 16156, labelled 
    research); watched straight through, and again paused for 10 seconds at 18 s while they sit,
    with the camera lost for 5 seconds at 23 s.
 E  Correction: B again; the owner names a segment, corrects it, and the backend is restarted.
+F  The pilot's checklist, one person close enough for postures, on GMDCSA24 clips: the share of
+   each labelled stretch in which the page showed that posture (walking, sitting and lying as the
+   dataset labels them; standing and bending read off the frames by eye); someone leaving, the
+   room emptying and someone coming back; a minute of nobody; and someone hidden for 1.5 s. The
+   clips never show their room empty, so "nobody" is the clip's median picture with camera
+   noise, and "hidden" is that picture pasted over the person: made up, unlike the rest.
 """
 
 import argparse
@@ -37,6 +43,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import cv2
+import numpy as np
 from cvpipeline.device import video_images
 from fastapi.testclient import TestClient
 
@@ -45,7 +52,8 @@ from demo_api.app import create_app
 DAY = "2026-12-19"
 START = int(datetime(2026, 12, 19, 9, tzinfo=UTC).timestamp() * 1000)
 RATE = 10
-LONGEST = 640
+HERE = "http://127.0.0.1"
+LONGEST = 1280
 VIDEOS = {
     "one": "videos/caviar/Rest_InChair.mpg",
     "two": "videos/stage2-two-person/pexels_4008311.mp4",
@@ -55,6 +63,16 @@ VIDEOS = {
     "sitting": "videos/stage2-unseen/mixkit_16156.mp4",
     "dinner": "videos/stage3-public/42982/mixkit_42982.mp4",
     "dance": "videos/stage3-public/42262/mixkit_42262.mp4",
+}
+GMDCSA24 = "videos/stage2-public/gmdcsa24"
+SPANS = {  # clip: (posture, from, to) in seconds
+    "Subject 1/ADL/08": [("walking", 0.5, 5.5)],
+    "Subject 1/ADL/13": [("walking", 0.5, 2.5), ("sitting", 3, 6)],
+    "Subject 1/ADL/15": [("bending", 1.5, 2.4), ("sitting", 4.5, 7)],
+    "Subject 1/ADL/03": [("lying", 1.5, 6)],
+    "Subject 2/ADL/21": [("bending", 1.5, 3.8), ("standing", 4.5, 6.6)],
+    "Subject 2/ADL/18": [("standing", 2.5, 11)],
+    "Subject 2/ADL/03": [("lying", 8.5, 11)],
 }
 LABELS = "checks/stage03_profiles/labels.json"
 
@@ -343,7 +361,7 @@ def _sum(found: dict, posture: str | None = None) -> float:
 
 
 def scenario_e(data: Path, clips) -> dict:
-    with TestClient(create_app(data)) as client:
+    with TestClient(create_app(data), base_url=HERE) as client:
         sam, alex = add_person(client, "Sam"), add_person(client, "Alex")
         with client.websocket_connect("/monitor?camera_id=scenario") as socket:
             Player(socket).play(clips["two"])
@@ -357,7 +375,7 @@ def scenario_e(data: Path, clips) -> dict:
         client.put(f"/monitor/segments/{segment['id']}/person", json={"person_id": alex})
         day = summary(client)
         steps["corrected_to_alex"] = [_observed(day, sam), _observed(day, alex)]
-    with TestClient(create_app(data)) as client:  # the backend restarted
+    with TestClient(create_app(data), base_url=HERE) as client:  # the backend restarted
         day = summary(client)
         steps["after_restart"] = [_observed(day, sam), _observed(day, alex)]
         kinds = [e["kind"] for e in session(client)["events"]]
@@ -371,6 +389,62 @@ def scenario_e(data: Path, clips) -> dict:
             "kept_after_restart": steps["after_restart"] == steps["corrected_to_alex"],
         },
     }
+
+
+def scenario_f(client, footage: Path) -> dict:
+    shown, checks = {}, {}
+
+    def watch(camera_id: str, clip) -> tuple[list, dict]:
+        """What the page showed for each frame, and what was kept."""
+        seen = []
+        with client.websocket_connect(f"/monitor?camera_id={camera_id}") as socket:
+            Player(socket).play(clip, on_frame=lambda t, reply: seen.append((t, reply)))
+        sessions = client.get("/monitor/sessions").json()
+        mine = next(s for s in sessions if s["camera_id"] == camera_id)
+        shown[camera_id] = report(client.get(f"/monitor/sessions/{mine['id']}").json())
+        return seen, shown[camera_id]
+
+    for name, spans in SPANS.items():
+        clip = frames(footage / GMDCSA24 / f"{name}.mp4")
+        seen, _ = watch(name.replace("/", "-").replace(" ", ""), clip)
+        for posture, start, end in spans:
+            during = [r for t, r in seen if start * 1000 <= t < end * 1000]
+            states = [t["posture"]["state"] for r in during for t in r["tracks"][:1]]
+            checks[f"{posture}, {name}"] = {
+                "share_right": round(states.count(posture) / len(during), 2),
+                "shown": {state: states.count(state) for state in sorted(set(states))},
+                "frames": len(during),
+            }
+
+    walking = frames(footage / GMDCSA24 / "Subject 1/ADL/08.mp4")
+    pictures = [cv2.imdecode(np.frombuffer(jpeg, np.uint8), 1) for _, jpeg in walking]
+    empty = np.median(pictures, axis=0)
+    noise = np.random.default_rng(0)
+
+    def nobody() -> bytes:
+        picture = np.clip(empty + noise.normal(0, 3, empty.shape), 0, 255).astype(np.uint8)
+        return cv2.imencode(".jpg", picture, [cv2.IMWRITE_JPEG_QUALITY, 80])[1].tobytes()
+
+    end = walking[-1][0] + 100
+    away = [(end + i * 100, nobody()) for i in range(150)]
+    back = [(end + 15_000 + t, jpeg) for t, jpeg in walking]
+    _, kept = watch("leaves-and-returns", walking + away + back)
+    checks["leaving, an empty room, and coming back"] = {
+        "room": kept["room"],
+        "segments": [[s["track_id"], s["from"], s["to"], s["ended_by"]] for s in kept["segments"]],
+    }
+    seen, kept = watch("nobody", [(i * 100, nobody()) for i in range(600)])
+    checks["a minute of nobody"] = {
+        "frames_with_someone": sum(bool(r["people"] or r.get("tracks")) for _, r in seen),
+        "room": kept["room"],
+    }
+    hidden = [(t, nobody() if 2500 <= t < 4000 else jpeg) for t, jpeg in walking]
+    _, kept = watch("hidden", hidden)
+    checks["hidden for 1.5 s while walking"] = {
+        "room": kept["room"],
+        "segments": [[s["track_id"], s["from"], s["to"], s["ended_by"]] for s in kept["segments"]],
+    }
+    return shown | {"checks": checks}
 
 
 def _apart(a: dict, b: dict) -> bool:
@@ -388,20 +462,26 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("footage", type=Path)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--only", default="a,a2,b,b2,c,c2,d,e")
+    parser.add_argument("--only", default="a,a2,b,b2,c,c2,d,e,f")
     args = parser.parse_args()
-    clips = {name: frames(args.footage / path) for name, path in VIDEOS.items()}  # small JPEGs
+    chosen = args.only.split(",")
+    clips = {}
+    if chosen != ["f"]:  # which reads its own
+        clips = {name: frames(args.footage / path) for name, path in VIDEOS.items()}
     results = {}
-    for name in args.only.split(","):
+    for name in chosen:
         with tempfile.TemporaryDirectory() as folder:
             if name == "e":
                 results[name] = scenario_e(Path(folder), clips)
+            elif name == "f":
+                with TestClient(create_app(Path(folder)), base_url=HERE) as client:
+                    results[name] = scenario_f(client, args.footage)
             elif name == "c2":
                 labels = json.loads((args.footage / LABELS).read_text())["clips"]
-                with TestClient(create_app(Path(folder))) as client:
+                with TestClient(create_app(Path(folder)), base_url=HERE) as client:
                     results[name] = scenario_c2(client, clips, labels["mixkit_42262"]["order"])
             else:
-                with TestClient(create_app(Path(folder))) as client:
+                with TestClient(create_app(Path(folder)), base_url=HERE) as client:
                     results[name] = globals()[f"scenario_{name}"](client, clips)
         print(name, json.dumps(results[name]["checks"]), flush=True)
     args.out.write_text(json.dumps(results, indent=1) + "\n")

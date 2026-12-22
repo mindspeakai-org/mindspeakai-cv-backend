@@ -31,11 +31,14 @@ from cvpipeline.room import (
 )
 
 from .store import Store
+from .visits import LEFT, Visit, visits
 
 RETENTION_DAYS = 30
 FOREVER = 2**62  # ms: the end of something still going on
 GAPS = ("paused", "unavailable")
 MAX_EVENTS = 500
+MAX_MOVEMENTS = 20  # arrivals and departures told, the latest
+MAX_REMEMBERED = 50  # sessions told of in someone's memory; totals count them all
 
 SCHEMA = """
 -- One monitoring connection: one camera or video, from its first frame to its last.
@@ -412,6 +415,99 @@ class History:
             | {"covered_seconds": round(covered, 1), "gaps": gaps},
         }
 
+    # People
+
+    def presence(self, session_id: str, until: int) -> dict:
+        """Who has been in view during a session, and who came and went, up to `until`."""
+        with self.store.connect() as db:
+            found = _visits(db, session_id, until)
+        names = self.names({visit.person_id for visit in found})
+        latest = {visit.person_id: visit for visit in found}  # they are in order of arrival
+        moves = []
+        for visit in found:
+            who = {"person_id": visit.person_id, "name": names.get(visit.person_id)}
+            arrived = {"at": visit.arrived, "at_start": visit.at_start}
+            moves.append({"kind": "arrived", **who, **arrived})
+            if visit.ended == LEFT:
+                moves.append({"kind": "left", **who, "at": visit.last_seen, "at_start": False})
+        return {
+            "session_id": session_id,
+            "at": until,
+            "people": [
+                {
+                    "name": names.get(person_id),
+                    "visits": sum(v.person_id == person_id for v in found),
+                    **_visit(visit),
+                }
+                for person_id, visit in latest.items()
+            ],
+            "movements": sorted(moves, key=lambda move: move["at"])[-MAX_MOVEMENTS:],
+        }
+
+    def memory(self, person_id: int, source: str, live: dict | None = None) -> dict | None:
+        """What is remembered of someone, from cameras or from recorded videos.
+
+        None if there is no such person. `live` has what is still going on, as for `summary`,
+        with its session and the time of its latest frame.
+        """
+        name = self.names({person_id}).get(person_id)
+        if name is None:
+            return None
+        with self.store.connect() as db:
+            sessions = db.execute(
+                """
+                SELECT * FROM monitor_sessions WHERE source = ? AND id IN
+                    (SELECT session_id FROM monitor_segments WHERE person_id = ?)
+                ORDER BY saved_at DESC, started_at DESC
+                """,
+                (source, person_id),
+            ).fetchall()
+            rows = db.execute(
+                """
+                SELECT postures.*, segments.session_id FROM monitor_postures AS postures
+                JOIN monitor_segments AS segments ON segments.id = postures.segment_id
+                JOIN monitor_sessions AS sessions ON sessions.id = segments.session_id
+                WHERE segments.person_id = ? AND sessions.source = ?
+                """,
+                (person_id, source),
+            ).fetchall()
+            intervals = {row["id"]: dict(row) for row in rows}
+            if live:
+                for interval, who in live["postures"]:
+                    if who == person_id:
+                        intervals[interval.id] = asdict(interval) | {"session_id": live["session"]}
+            told = []
+            for row in sessions:
+                going_on = live is not None and row["id"] == live["session"]
+                until = live["at"] if going_on else row["last_seen_at"]
+                mine = [v for v in _visits(db, row["id"], until) if v.person_id == person_id]
+                seconds = _totals(i for i in intervals.values() if i["session_id"] == row["id"])
+                told.append(
+                    {
+                        **_session(row),
+                        "watched_at": row["saved_at"],  # a video's own times say nothing of when
+                        "visits": [_visit(visit) for visit in mine],
+                        **seconds,
+                    }
+                )
+        seen = [visit for session in told for visit in session["visits"]]
+        return {
+            "person_id": person_id,
+            "name": name,
+            "source": source,
+            "kept_days": RETENTION_DAYS,
+            # Times in different videos can't be put in order
+            "first_seen": min((v["arrived"] for v in seen), default=None)
+            if source == "camera"
+            else None,
+            "last_seen": max((v["last_seen"] for v in seen), default=None)
+            if source == "camera"
+            else None,
+            "visits": len(seen),
+            **_totals(intervals.values()),
+            "sessions": told[:MAX_REMEMBERED],
+        }
+
     # Doorways (experimental)
 
     def doorway(self, camera_id: str) -> tuple | None:
@@ -504,6 +600,34 @@ def _seconds(db, where: str, values: tuple) -> dict[str, dict[str, float]]:
     for row in rows:
         found.setdefault(row["segment_id"], {})[row["posture"]] = round(row["ms"] / 1000, 1)
     return found
+
+
+def _visits(db, session_id: str, until: int) -> list[Visit]:
+    began = db.execute("SELECT started_at FROM monitor_sessions WHERE id = ?", (session_id,))
+    found = began.fetchone()
+    if found is None:  # nothing of it has been saved yet
+        return []
+    rows = db.execute(
+        "SELECT id, started_at, ended_at, person_id, status, ended_by FROM monitor_segments"
+        " WHERE session_id = ?",
+        (session_id,),
+    )
+    return visits([dict(row) for row in rows], found["started_at"], until)
+
+
+def _visit(visit: Visit) -> dict:
+    return asdict(visit) | {"seconds": visit.seconds}
+
+
+def _totals(intervals) -> dict:
+    """Seconds in each posture, and altogether."""
+    seconds = {posture: 0.0 for posture in POSTURES}
+    for row in intervals:
+        seconds[row["posture"]] += (row["ended_at"] - row["started_at"]) / 1000
+    return {
+        "seconds": {posture: round(value, 1) for posture, value in seconds.items()},
+        "observed_seconds": round(sum(seconds.values()), 1),
+    }
 
 
 def _session(row) -> dict:

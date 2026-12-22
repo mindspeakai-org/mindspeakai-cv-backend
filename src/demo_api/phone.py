@@ -6,6 +6,8 @@ so this serves everything from one HTTPS address and only to phones paired with 
 
 import argparse
 import hashlib
+import ipaddress
+import platform
 import secrets
 import socket
 import subprocess
@@ -143,6 +145,30 @@ def local_address() -> str:
     return address
 
 
+def behind_windows(address: str) -> bool:
+    """Whether this is WSL with an address of its own, which only Windows itself can reach."""
+    wsl = "microsoft" in platform.release().lower()
+    return wsl and ipaddress.ip_address(address) in ipaddress.ip_network("172.16.0.0/12")
+
+
+def windows_steps(address: str, port: int) -> str:
+    return f"""Phones can't reach this program yet, because it runs inside Windows (WSL).
+
+The easy way: film with the phone's own camera app, copy the video to this computer, run
+./start.sh and upload it on the Collect page.
+
+To use the phone's browser instead, let Windows pass phones on:
+1. In Windows, right-click Start, choose "Terminal (Admin)", and run both lines:
+   netsh interface portproxy add v4tov4 listenport={port} listenaddress=0.0.0.0 connectport={port} connectaddress={address}
+   netsh advfirewall firewall add rule name="MindSpeakAI phone" dir=in action=allow protocol=TCP localport={port} remoteip=localsubnet
+2. In the same window run `ipconfig`, and find "IPv4 Address" under your Wi-Fi.
+3. Here, run: ./start.sh --phone --address THAT_ADDRESS
+Step 1 is needed again after Windows restarts, as the address changes. To undo it:
+   netsh interface portproxy delete v4tov4 listenport={port} listenaddress=0.0.0.0
+   netsh advfirewall firewall delete rule name="MindSpeakAI phone"
+"""  # noqa: E501
+
+
 def certificate(folder: Path, address: str) -> tuple[Path, Path]:
     """A self-signed certificate for this address, made again when it changes or runs out."""
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -167,11 +193,19 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Serve the dashboard to phones on this Wi-Fi")
     parser.add_argument("--web", type=Path, required=True, help="the exported dashboard")
     parser.add_argument("--port", type=int, default=8443)
+    parser.add_argument(
+        "--address",
+        type=ipaddress.IPv4Address,
+        help="where phones find this computer, if that isn't its own address",
+    )
     args = parser.parse_args()
     if not (args.web / "index.html").exists():
         sys.exit(f"No dashboard in {args.web}. Run phone.sh, which builds it")
 
-    address = local_address()
+    own = local_address()
+    if args.address is None and behind_windows(own):
+        sys.exit(windows_steps(own, args.port))
+    address = str(args.address or own)
     origin = f"https://{address}:{args.port}"
 
     def announce(code: str) -> None:
@@ -188,7 +222,7 @@ def main() -> None:
     app = create_phone_app(config.DATA_DIR, args.web, origin, announce)
     uvicorn.run(
         app,
-        host=address,
+        host=own,
         port=args.port,
         ssl_certfile=str(cert),
         ssl_keyfile=str(key),
