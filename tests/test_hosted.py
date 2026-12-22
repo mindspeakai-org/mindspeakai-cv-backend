@@ -5,6 +5,7 @@ import pytest
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
+from test_monitor import frame
 
 from demo_api import config, hosted
 from demo_api.accounts import COOKIE, PUBLIC, new_link
@@ -109,11 +110,12 @@ def test_every_route_needs_signing_in(app, browser):
     for path in ("/docs", "/openapi.json", "/nothing"):
         assert stranger.get(path).status_code == 401
     assert stranger.get("/health").json() == {"ok": True}
-    with (
-        pytest.raises(WebSocketDisconnect),
-        stranger.websocket_connect("wss://api.example.com/live"),
-    ):
-        pass
+    for path in ("/live", "/monitor"):
+        with (
+            pytest.raises(WebSocketDisconnect),
+            stranger.websocket_connect(f"wss://api.example.com{path}"),
+        ):
+            pass
 
 
 def test_contributors_are_refused_unless_a_route_is_listed(app, join):
@@ -124,8 +126,11 @@ def test_contributors_are_refused_unless_a_route_is_listed(app, join):
         url = path.replace("{clip_id}", "1").replace("{activity_id}", "1")
         reply = sam.request(method, url, json=bodies.get(path))
         assert reply.status_code == 403, (method, path)
-    with pytest.raises(WebSocketDisconnect), sam.websocket_connect("wss://api.example.com/live"):
-        pass
+    for path in ("/live", "/monitor"):
+        with pytest.raises(WebSocketDisconnect) as closed:
+            with sam.websocket_connect(f"wss://api.example.com{path}") as socket:
+                socket.receive_json()
+        assert closed.value.code == 1008
 
 
 def test_contributors_only_reach_their_own_data(owner, join, video):
@@ -267,3 +272,13 @@ def test_owner_link_command(tmp_path, owner, browser, monkeypatch, capsys):
 def test_local_mode_has_no_login(client):
     assert client.get("/me").json() == {"hosted": False, "owner": True, "person_id": None}
     assert client.post("/join", json={"token": "x"}).status_code == 404
+
+
+def test_the_owner_can_monitor(owner, join):
+    join("Sam")  # contributors don't stop the owner watching
+    with owner.websocket_connect(
+        "wss://api.example.com/monitor", headers={"Origin": DASHBOARD}
+    ) as socket:
+        socket.send_bytes(frame())
+        assert socket.receive_json()["type"] == "observation"
+    assert owner.get("/monitor").json()["watching"] is None

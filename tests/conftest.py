@@ -5,7 +5,10 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
+from demo_api import config
 from demo_api.app import create_app
+
+config.OWN_HOSTS.add("testserver")  # what TestClient calls this computer
 
 
 @pytest.fixture

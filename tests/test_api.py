@@ -4,6 +4,7 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
+from demo_api import processing
 from demo_api.app import create_app
 from demo_api.store import Store
 
@@ -114,3 +115,21 @@ def test_waiting_clips_resume_after_a_restart(tmp_path, video):
             assert time.monotonic() < deadline
             time.sleep(0.05)
         assert client.get("/clips").json()[0]["status"] == "ready"
+
+
+def test_a_clip_being_converted_when_the_program_stops_is_converted_at_the_next_start(
+    client, session, upload, video, tmp_path, monkeypatch
+):
+    def stopped(*_):
+        raise processing.Interrupted
+
+    with monkeypatch.context() as patch:
+        patch.setattr(processing, "transcode", stopped)
+        clip = upload(session["id"], video, wait=False)
+        client.__exit__(None, None, None)
+    with TestClient(create_app(tmp_path)) as again:
+        deadline = time.monotonic() + 60
+        while (found := again.get("/clips").json()[0])["status"] == "processing":
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+    assert found["id"] == clip["id"] and found["status"] == "ready"
