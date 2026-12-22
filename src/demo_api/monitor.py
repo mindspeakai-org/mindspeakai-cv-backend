@@ -16,7 +16,9 @@ Then send:
   later observations, or false to stop. It is answered with `{"type": "options", ...}`.
 
 Each frame is answered with an observation as described in cvpipeline.scene, with what
-cvpipeline.room adds: `session_id`, `room`, `tracks` and `events`, and more `metrics`. Names are
+cvpipeline.room adds: `session_id`, `room`, `tracks` and `events`, the things followed
+(`object_tracks`) and what is between them and people (`relationships`), and more `metrics`. A
+track's `actions` are what that person is doing now, beside their `posture`. Names are
 filled in here, as `name` (and `previous_name` in events) beside each person id. Frames are
 analysed in memory and never stored or logged; what happened is kept as history (history.py).
 
@@ -42,6 +44,7 @@ import numpy as np
 from anyio import to_thread
 from cvpipeline import room as rooms
 from cvpipeline.faces import FaceReader
+from cvpipeline.hands import HandReader
 from cvpipeline.pose import PoseEstimator
 from cvpipeline.room import Doorway, Room, Segment, Update
 from cvpipeline.scene import (
@@ -116,6 +119,7 @@ class Monitor:
         load=SceneDetector,
         human: Callable[[], tuple] = load_human,
         history: History | None = None,
+        hands: Callable[[], HandReader] = HandReader,
     ):
         self._load = load
         self._load_human = human
@@ -125,6 +129,7 @@ class Monitor:
         self._faces: FaceReader | None = None
         self._human = "not_loaded"  # "loaded" once tried; what loaded is in _pose and _faces
         self._problems: dict[str, str] = {}  # why a reader couldn't be loaded, by reader
+        self._hands = hands()  # it loads its model when a hand is first near something
         self._gallery: dict | None = None  # enrolled faces, read again after a change
         self._names: dict[int, str] | None = None
         # One frame or change at a time: the models and the room can't share themselves.
@@ -322,7 +327,11 @@ class Monitor:
             "human": {
                 "pose": _state(loaded, self._pose),
                 "faces": _state(loaded, self._faces),
-                "problems": dict(self._problems),
+                "hands": "unavailable"
+                if self._hands.problem
+                else _state(self._hands.loaded, self._hands),
+                "problems": self._problems
+                | ({"hands": self._hands.problem} if self._hands.problem else {}),
                 # How postures are read: the rules, then the learned model where they can't tell
                 "posture": "learned" if rooms.POSTURE_MODEL else "rules",
             },
@@ -354,6 +363,8 @@ class Monitor:
             self._faces,
             self._enrolled,
             Doorway(door) if door else None,
+            hands=self._hands,
+            interactions=True,
         )
         watch.session = {
             "id": session_id,

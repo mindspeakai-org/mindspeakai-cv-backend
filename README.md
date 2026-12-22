@@ -48,7 +48,7 @@ Then open http://127.0.0.1:8000/docs to see every request and try it.
 | `training.py` | Trains the models and keeps the current ones ready |
 | `live.py` | Live recognition over a WebSocket |
 | `monitor.py` | Watching a camera for people, objects and pets, over a WebSocket |
-| `history.py` | What monitoring keeps: sessions, segments, posture and room intervals, events |
+| `history.py` | What monitoring keeps: sessions, segments, posture and room intervals, actions, events |
 | `visits.py` | When each person arrived and left, worked out from the history |
 | `phone.py` | Serves phones on the same Wi-Fi |
 | `hosted.py`, `accounts.py` | Serves invited people over the internet |
@@ -75,7 +75,7 @@ uv run ruff format .
 - Enrolling a face keeps measurements of it, never the photos. `PUT /people/{id}/face` replaces
   them and `DELETE` removes them. They are used for live recognition only, never for training.
 - Live camera frames are processed in memory and never stored or logged. That includes
-  `/monitor`. What monitoring keeps is times, postures and events, never pictures, faces or body
+  `/monitor`. What monitoring keeps is times, postures, actions and events, never pictures, faces or body
   points. It is deleted after 30 days, with the person it was given to, or on request.
 - The original upload is deleted once converted; the H.264 copy is kept for replay.
 
@@ -120,9 +120,15 @@ described in `monitor.py` and the main repository's PERCEPTION.md.
 - Like `/live`, it is the owner's alone.
 
 Each observation also follows the people in view: a track number, posture and how long it has
-lasted, who they are when their enrolled face or the owner says so, and the room's state. A
-connection is one monitoring **session**, kept in the database as segments (stretches of one
-person), posture and room intervals, and events. Sessions from a video file are marked `video` and
+lasted, who they are when their enrolled face or the owner says so, and the room's state. It follows
+the things around them too: `object_tracks` has each with its number and who holds it,
+`relationships` what is between a person and a thing, and each track's `actions` what they are doing
+and the signs it was recognised by. The main repository's ACTION_RECOGNITION.md describes them.
+
+A connection is one monitoring **session**, kept in the database as segments (stretches of one
+person), posture and room intervals, actions (who did what with what, from when to when), and
+events. Actions belong to a segment: naming it names them, and deleting the person or the session
+deletes them. Sessions from a video file are marked `video` and
 never count towards the household's days. Routes, all owner only:
 
 - `GET /monitor/sessions`, `GET` and `DELETE /monitor/sessions/{id}`, `DELETE /monitor/history`.

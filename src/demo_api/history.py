@@ -1,9 +1,11 @@
-"""Monitoring history: who was in view, in what posture, from when to when.
+"""Monitoring history: who was in view, in what posture, and doing what, from when to when.
 
 What `cvpipeline.room` reports is kept here as it comes: sessions, segments (a stretch of one
-tracked person, with who they are), posture intervals, the room's state, and events. Totals are
-always worked out from the intervals, so a correction to who someone was changes every total
-that depends on it. Pictures, faces and body points are never kept.
+tracked person, with who they are), posture intervals, what they did with the things around them
+(actions), the room's state, and events. Totals are always worked out from the intervals, so a
+correction to who someone was changes every total that depends on it. An action belongs to its
+segment too: it is always of whoever that segment is now known to be, and goes when it does.
+Pictures, faces and body points are never kept.
 
 Times are milliseconds in the frames' own clock: since the epoch for a camera, the place in the
 video for a recorded video. Recorded videos are kept apart (`source`) and never count towards a
@@ -24,6 +26,7 @@ from cvpipeline.room import (
     CLEARED,
     MANUAL,
     ROOM_STATES,
+    Action,
     Event,
     Interval,
     RoomInterval,
@@ -36,7 +39,7 @@ from .visits import LEFT, Visit, visits
 RETENTION_DAYS = 30
 FOREVER = 2**62  # ms: the end of something still going on
 GAPS = ("paused", "unavailable")
-MAX_EVENTS = 500
+MAX_EVENTS = MAX_ACTIONS = 500
 MAX_MOVEMENTS = 20  # arrivals and departures told, the latest
 MAX_REMEMBERED = 50  # sessions told of in someone's memory; totals count them all
 
@@ -73,6 +76,23 @@ CREATE TABLE IF NOT EXISTS monitor_postures (
     ended_at INTEGER NOT NULL,
     CHECK (ended_at >= started_at)
 );
+-- Something someone did, such as drinking, beside their posture and not instead of it. `object`
+-- is the number a thing had in that session only ("bottle_01"). `signs` lists what it was
+-- recognised by, and `quality` how much of that was seen: neither is a probability.
+CREATE TABLE IF NOT EXISTS monitor_actions (
+    id TEXT PRIMARY KEY,
+    segment_id TEXT NOT NULL REFERENCES monitor_segments (id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    object TEXT,
+    category TEXT,
+    hand TEXT CHECK (hand IN ('left', 'right', 'both')),
+    started_at INTEGER NOT NULL,
+    ended_at INTEGER NOT NULL,
+    quality TEXT NOT NULL,
+    signs TEXT NOT NULL DEFAULT '[]',
+    source TEXT NOT NULL,
+    CHECK (ended_at >= started_at)
+);
 CREATE TABLE IF NOT EXISTS monitor_room (
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL REFERENCES monitor_sessions (id) ON DELETE CASCADE,
@@ -101,6 +121,7 @@ CREATE TABLE IF NOT EXISTS monitor_doorways (
 CREATE INDEX IF NOT EXISTS monitor_segments_session ON monitor_segments (session_id);
 CREATE INDEX IF NOT EXISTS monitor_segments_person ON monitor_segments (person_id);
 CREATE INDEX IF NOT EXISTS monitor_postures_segment ON monitor_postures (segment_id);
+CREATE INDEX IF NOT EXISTS monitor_actions_segment ON monitor_actions (segment_id);
 CREATE INDEX IF NOT EXISTS monitor_postures_time ON monitor_postures (started_at);
 CREATE INDEX IF NOT EXISTS monitor_room_session ON monitor_room (session_id);
 CREATE INDEX IF NOT EXISTS monitor_events_session ON monitor_events (session_id, at);
@@ -210,6 +231,18 @@ class History:
                 """,
                 (session_id, MAX_EVENTS),
             ).fetchall()
+            actions = db.execute(
+                """
+                SELECT * FROM (
+                    SELECT actions.*, segments.track_id, segments.person_id, people.name
+                    FROM monitor_actions AS actions
+                    JOIN monitor_segments AS segments ON segments.id = actions.segment_id
+                    LEFT JOIN people ON people.id = segments.person_id
+                    WHERE segments.session_id = ? ORDER BY actions.started_at DESC LIMIT ?
+                ) ORDER BY started_at
+                """,
+                (session_id, MAX_ACTIONS),
+            ).fetchall()
             room = db.execute(
                 "SELECT state, started_at, ended_at FROM monitor_room WHERE session_id = ?"
                 " ORDER BY started_at",
@@ -218,6 +251,7 @@ class History:
         return {
             "session": _session(found),
             "segments": [_segment(row, seconds.get(row["id"], {})) for row in segments],
+            "actions": [dict(row) | {"signs": json.loads(row["signs"])} for row in actions],
             "events": [_event(row) for row in events],
             "room": [dict(row) for row in room],
         }
@@ -562,6 +596,18 @@ def _write(db, record) -> None:
             ON CONFLICT (id) DO UPDATE SET ended_at = excluded.ended_at
             """,
             asdict(record),
+        )
+    elif isinstance(record, Action):
+        db.execute(
+            """
+            INSERT INTO monitor_actions VALUES
+                (:id, :segment_id, :kind, :object, :category, :hand, :started_at, :ended_at,
+                 :quality, :signs, :source)
+            ON CONFLICT (id) DO UPDATE SET
+                ended_at = excluded.ended_at, hand = excluded.hand,
+                quality = excluded.quality, signs = excluded.signs
+            """,
+            {**asdict(record), "signs": json.dumps(record.signs)},
         )
     elif isinstance(record, RoomInterval):
         db.execute(
