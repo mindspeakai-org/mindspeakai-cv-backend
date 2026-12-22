@@ -199,6 +199,7 @@ def test_test_footage_comes_from_another_occasion(client, footage):
 
 class Detector:
     model, input_size, min_confidence, weak_people = "fake", 416, 0.35, 0.1
+    weak_objects = 0.2
 
     def __init__(self, *_):
         pass
@@ -206,7 +207,7 @@ class Detector:
     def warm_up(self, _):
         pass
 
-    def detect(self, image, confidence=None):
+    def detect(self, image, weak_people=None, weak_objects=None):
         return [scene.Detection(0, "person", (100, 40, 200, 220), 0.9)]
 
 

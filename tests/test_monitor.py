@@ -25,11 +25,12 @@ class Fake:
     """A detector that always finds a person with a cup, a couch, a dog and a car."""
 
     model, input_size, min_confidence, weak_people = "fake", 416, 0.35, 0.1
+    weak_objects = 0.2
 
     def __init__(self):
         self.calls = 0
 
-    def detect(self, bgr, weak_people=None):
+    def detect(self, bgr, weak_people=None, weak_objects=None):
         self.calls += 1
         return [
             Detection(0, "person", (10, 20, 110, 230), 0.91),

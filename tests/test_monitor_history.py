@@ -45,11 +45,12 @@ class People:
     """A detector that finds whoever the test says is there."""
 
     model, input_size, min_confidence, weak_people = "fake", 416, 0.35, 0.1
+    weak_objects = 0.2
 
     def __init__(self):
         self.boxes = [LEFT]
 
-    def detect(self, bgr, weak_people=None):
+    def detect(self, bgr, weak_people=None, weak_objects=None):
         return [Detection(0, "person", box, 0.9) for box in self.boxes]
 
 
@@ -176,6 +177,7 @@ def test_people_are_followed_live(client):
     assert status["human"] == {
         "pose": "loaded",
         "faces": "loaded",
+        "hands": "not_loaded",  # nothing here is near a hand
         "problems": {},
         "posture": "learned",
     }
