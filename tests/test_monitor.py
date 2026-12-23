@@ -41,6 +41,24 @@ class Fake:
         ]
 
 
+class NoPictures:
+    """A video model that never has anything to say, without loading, or fetching, the real one."""
+
+    problem, loaded, took = None, False, 0.0
+
+    def show(self, who, at, image):
+        pass
+
+    def answer(self, who):
+        return None
+
+    def forget(self, who):
+        pass
+
+    def close(self):
+        pass
+
+
 @pytest.fixture
 def fake(monkeypatch):
     detector = Fake()
@@ -164,7 +182,7 @@ def test_bad_frames_end_the_session(client, fake, message):
         "{}",
         '{"camera_status": "asleep"}',
         "[1]",
-        '{"camera_status": "paused"}' + " " * 100,
+        '{"camera_status": "paused"}' + " " * 200,
     ],
 )
 def test_bad_statuses_end_the_session(client, text):

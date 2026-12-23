@@ -17,7 +17,7 @@ from cvpipeline.pose import Pose
 from cvpipeline.room import Event, Interval, Segment
 from cvpipeline.scene import Detection
 from fastapi.testclient import TestClient
-from test_monitor import NOW, closed_with, frame
+from test_monitor import NOW, NoPictures, closed_with, frame
 
 from demo_api import app as app_module
 from demo_api import monitor as monitor_module
@@ -106,7 +106,8 @@ def parts(monkeypatch):
     detector, poses, faces = People(), Poses(), Faces()
 
     def make(**kw):
-        return Monitor(load=lambda: detector, human=lambda: (poses, faces, {}), **kw)
+        human = lambda: (poses, faces, {})  # noqa: E731
+        return Monitor(load=lambda: detector, human=human, video=NoPictures, **kw)
 
     monkeypatch.setattr(app_module, "Monitor", make)
     return detector, poses, faces
@@ -178,6 +179,7 @@ def test_people_are_followed_live(client):
         "pose": "loaded",
         "faces": "loaded",
         "hands": "not_loaded",  # nothing here is near a hand
+        "video": "not_loaded",  # and none comes up
         "problems": {},
         "posture": "learned",
     }
@@ -203,6 +205,11 @@ def test_skeletons_only_when_asked_for(client):
         '{"options": {"skeleton": true, "faces": true}}',
         '{"options": true}',
         '{"options": {"skeleton": true}, "camera_status": "paused"}',
+        '{"options": {}}',
+        '{"options": {"diagnosis": 1}}',
+        '{"options": {"paths": true}}',
+        '{"options": {"paths": {"video": false}}}',  # all four, or it isn't said which are on
+        '{"options": {"paths": {"objects": 1, "closer": 1, "movement": 1, "video": 1}}}',
     ],
 )
 def test_bad_options_end_the_session(client, text):
@@ -221,9 +228,8 @@ def test_watching_begins_after_the_models_have_loaded(tmp_path, parts, monkeypat
         return poses, faces, {}
 
     monkeypatch.setattr(monitor_module, "SLOW_LOAD", 0.01)
-    monkeypatch.setattr(
-        app_module, "Monitor", lambda **kw: Monitor(load=lambda: detector, human=slowly, **kw)
-    )
+    make = lambda **kw: Monitor(load=lambda: detector, human=slowly, video=NoPictures, **kw)  # noqa: E731
+    monkeypatch.setattr(app_module, "Monitor", make)
     with TestClient(create_app(tmp_path)) as client:
         with client.websocket_connect("/monitor?camera_id=lounge") as socket:
             socket.send_bytes(frame(NOW))

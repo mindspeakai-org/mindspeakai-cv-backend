@@ -1,27 +1,21 @@
 import sqlite3
 import struct
-import sys
 import threading
 import time
-from pathlib import Path
 
 import cv2
-import cvpipeline
 import numpy as np
 import pytest
 from cvpipeline.bundle import Bundle
 from fastapi.testclient import TestClient
+from movement import person
 from starlette.websockets import WebSocketDisconnect
 
 from demo_api.app import create_app
 from demo_api.export import export
 from demo_api.store import Store
 
-# Reuse the pipeline's made-up people.
-sys.path.append(str(Path(cvpipeline.__file__).parents[2] / "tests"))
-from movement import person  # noqa: E402
-
-QUALITY = {"ok": True, "problems": []}
+QUALITY = {"ok": True, "problems": [], "duration": 5.0}
 
 
 def record(store, person_id, activity_id, move, count=6, copying=None, **style):
@@ -207,10 +201,19 @@ def test_older_databases_are_upgraded(tmp_path):
             "CREATE TABLE sessions (id INTEGER PRIMARY KEY, person_id INTEGER NOT NULL,"
             " activity_id INTEGER NOT NULL, created_at TEXT)"
         )
+        db.execute(
+            "CREATE TABLE clips (id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL,"
+            " created_at TEXT, status TEXT NOT NULL DEFAULT 'processing', error TEXT,"
+            " quality TEXT, accepted INTEGER NOT NULL DEFAULT 0)"
+        )
+        db.execute("INSERT INTO sessions VALUES (1, 1, 1, '')")
+        db.execute("INSERT INTO clips VALUES (1, 1, '', 'ready', NULL, '{}', 1)")
     store = Store(tmp_path)
     Store(tmp_path)  # upgrading twice is harmless
     with store.connect() as db:
         assert "copying_id" in {row["name"] for row in db.execute("PRAGMA table_info(sessions)")}
+        [clip] = db.execute("SELECT * FROM clips").fetchall()
+        assert (clip["starts"], clip["ends"], clip["accepted"]) == (None, None, 1)
 
 
 def test_export_for_a_device(recorded, tmp_path):

@@ -603,9 +603,12 @@ def _write(db, record) -> None:
             INSERT INTO monitor_actions VALUES
                 (:id, :segment_id, :kind, :object, :category, :hand, :started_at, :ended_at,
                  :quality, :signs, :source)
+            -- It may have become clearer what it is: from what, or that they eat and don't drink
             ON CONFLICT (id) DO UPDATE SET
-                ended_at = excluded.ended_at, hand = excluded.hand,
-                quality = excluded.quality, signs = excluded.signs
+                kind = excluded.kind, object = excluded.object, category = excluded.category,
+                hand = excluded.hand, started_at = excluded.started_at,
+                ended_at = excluded.ended_at, quality = excluded.quality,
+                signs = excluded.signs, source = excluded.source
             """,
             {**asdict(record), "signs": json.dumps(record.signs)},
         )

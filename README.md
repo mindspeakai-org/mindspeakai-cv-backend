@@ -45,7 +45,7 @@ Then open http://127.0.0.1:8000/docs to see every request and try it.
 | `app.py` | Every request the API answers |
 | `store.py` | The database, and the folder of files for each clip |
 | `processing.py` | Runs the pipeline on uploaded clips, one at a time |
-| `training.py` | Trains the models and keeps the current ones ready |
+| `training.py` | Trains the models and keeps the current ones ready, for Live and for Monitor |
 | `live.py` | Live recognition over a WebSocket |
 | `monitor.py` | Watching a camera for people, objects and pets, over a WebSocket |
 | `history.py` | What monitoring keeps: sessions, segments, posture and room intervals, actions, events |
@@ -92,6 +92,10 @@ Sessions matter later: training must hold out whole sessions to measure accuracy
 - `POST /model/train` trains on every accepted clip, after any clips still being processed.
   `GET /model` gives progress, the accuracy report, and whether clips have changed since.
 - Training also learns each person's style for activities that 2 or more people have recorded.
+- The same button teaches a model of the household's own activities for Monitor, from the same clips.
+  See [below](#activities-taught-for-monitor).
+- `PATCH /clips/{id}` with `{"interval": [2.0, 6.5]}` says which seconds of a clip show the activity, and
+  `null` that all of it does. Training uses only those.
 - A session with a `copying_id` records someone deliberately copying another person. Those clips
   only test how well copying is noticed. They are never trained on or counted in `/summary`.
 - `WS /live` takes camera frames and replies with landmarks, who it is (from the face), the
@@ -116,14 +120,25 @@ described in `monitor.py` and the main repository's PERCEPTION.md.
   again.
 - The detector loads on the first frame and stays loaded. Frames are analysed one at a time, in
   a worker thread, so the rest of the API keeps answering meanwhile.
-- `GET /monitor` says which detector is used and what is being watched now, with its speed.
+- `GET /monitor` says which detector is used and what is being watched now, with its speed, and for
+  each other model, the optional video model included, whether it is loaded and what is wrong with it.
 - Like `/live`, it is the owner's alone.
 
 Each observation also follows the people in view: a track number, posture and how long it has
 lasted, who they are when their enrolled face or the owner says so, and the room's state. It follows
 the things around them too: `object_tracks` has each with its number and who holds it,
-`relationships` what is between a person and a thing, and each track's `actions` what they are doing
-and the signs it was recognised by. The main repository's ACTION_RECOGNITION.md describes them.
+`relationships` what is between a person and a thing, and each track's `actions` what they are doing,
+the signs it was recognised by and which ways of looking it came from (`source`). `last_action` is the last
+that ended. The main repository's ACTION_RECOGNITION.md and MULTIMODAL_ACTION_RECOGNITION.md describe them.
+
+The client may send `{"options": {...}}` at any time, with any of these, and is answered with
+`{"type": "options", ...}`. They last as long as the connection:
+
+| Option | Meaning | At first |
+|---|---|---|
+| `skeleton` | Send each person's body points too | `false` |
+| `diagnosis` | Send `paths` for each person: what each way of recognising makes of them, and what is missing | `false` |
+| `paths` | Which ways are used: `{"objects": , "closer": , "movement": , "video": }`, all four | All `true` |
 
 A connection is one monitoring **session**, kept in the database as segments (stretches of one
 person), posture and room intervals, actions (who did what with what, from when to when), and
@@ -139,6 +154,20 @@ never count towards the household's days. Routes, all owner only:
 - `GET /monitor/presence`: who is here now, and who came and went.
 - `GET /people/{id}/memory?source=camera|video`: when someone was seen, and for how long doing what.
 - `GET`, `PUT`, `DELETE /monitor/doorway`: an experimental doorway, for entry and exit events.
+
+### Activities taught for Monitor
+
+Every training makes a **version** in `data/activity_models/`, with how it did on clips that were held
+back. None is ever switched on by itself. Routes, all owner only:
+
+- `GET /activity-models`: the versions, which one is on, and what is wrong if it can't be used.
+- `POST /activity-models/{id}/activate`: switches it on, from the next frame. One that failed its checks, or
+  learned from a clip deleted since, needs `?force=true` (409 otherwise). `none` as the id switches off.
+- `POST /activity-models/rollback`: back to the version that was on before.
+- `DELETE /activity-models/{id}`.
+
+Deleting a person deletes every version that learned from them. Deleting a clip marks the versions that
+learned from it. The main repository's ACTIVITY_MODEL_GUIDE.md walks through it.
 
 `scripts/monitor_soak.py` watches a recording through a running server for as long as you like
 and checks what it kept. The main repository's HUMAN_INTELLIGENCE.md has the details.

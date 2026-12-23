@@ -1,6 +1,9 @@
+import sys
 import time
+from pathlib import Path
 
 import cv2
+import cvpipeline
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
@@ -9,6 +12,9 @@ from demo_api import config
 from demo_api.app import create_app
 
 config.OWN_HOSTS.add("testserver")  # what TestClient calls this computer
+
+# The pipeline's made-up people, and its stand-ins for models
+sys.path.append(str(Path(cvpipeline.__file__).parents[2] / "tests"))
 
 
 @pytest.fixture

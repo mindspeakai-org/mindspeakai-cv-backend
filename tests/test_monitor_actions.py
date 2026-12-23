@@ -1,15 +1,19 @@
 """What people do with things: shown live, kept as history, named and deleted with whoever did it.
 
 The detector and the pose reader are stand-ins playing a script: someone sitting takes a bottle,
-drinks from it and puts it back. Whether that is recognised in real video isn't tested here.
+drinks from it and puts it back. So is the video model, which says of them what a test has it say.
+Whether any of that is recognised in real video isn't tested here.
 """
 
 import json
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from acting import Pictures
 from cvpipeline.pose import Pose
 from cvpipeline.scene import Detection
+from cvpipeline.video_actions import VideoReader
 from fastapi.testclient import TestClient
 from test_monitor import frame
 
@@ -40,11 +44,13 @@ class Script:
 
     def __init__(self):
         self.now = 0.0
+        self.missed = False  # the bottle is never found
 
     def detect(self, image, weak_people=None, weak_objects=None):
         x, y = hand(self.now) if 3.2 <= self.now <= 7.6 else TABLE
         bottle = (round(x - 6), round(y - 18), round(x + 6), round(y + 14))
-        return [Detection(0, "person", PERSON, 0.9), Detection(39, "bottle", bottle, 0.8)]
+        found = [Detection(0, "person", PERSON, 0.9), Detection(39, "bottle", bottle, 0.8)]
+        return found[:1] if self.missed else found
 
     def estimate(self, image, key, box, time_ms, others=()):
         points = np.zeros((33, 3))
@@ -73,17 +79,37 @@ class NoFingers:
         return None
 
 
+class Video(Pictures):
+    """Says `saying(t)` of whoever it is shown, `t` seconds into the script, once that is set."""
+
+    def __init__(self):
+        super().__init__(lambda who, at: self.saying(at))
+        self.saying = None
+        self.closed = False
+
+    def answer(self, who):
+        return super().answer(who) if self.saying else None
+
+    def close(self):
+        self.closed = True
+
+
 @pytest.fixture
 def client(tmp_path, monkeypatch):
-    script = Script()
+    script, video = Script(), Video()
 
     def make(**kw):
-        return Monitor(load=lambda: script, human=lambda: (script, None, {}), hands=NoFingers, **kw)
+        return Monitor(
+            load=lambda: script, human=lambda: (script, None, {}), hands=NoFingers,
+            video=lambda: client.video, **kw,
+        )  # fmt: skip
 
     monkeypatch.setattr(app_module, "Monitor", make)
-    with TestClient(create_app(tmp_path)) as client:
-        client.script = script
-        yield client
+    client = SimpleNamespace(video=video)
+    with TestClient(create_app(tmp_path)) as opened:
+        opened.script, opened.video = script, video
+        yield opened
+    assert video.closed
 
 
 def play(client, socket, start, end, fps=10):
@@ -173,6 +199,136 @@ def test_deleting_a_session_deletes_what_was_done_in_it(client, tmp_path):
     assert rows("monitor_actions") == 2
     client.delete(f"/monitor/sessions/{session}")
     assert rows("monitor_actions") == rows("monitor_events") == rows("monitor_segments") == 0
+
+
+# When the bottle isn't found
+
+
+def drinks(t):
+    return {"drinking": 0.8} if 4.8 <= t <= 7 else {"drinking": 0.02}
+
+
+def options(socket, **chosen):
+    socket.send_text(json.dumps({"options": chosen}))
+    assert socket.receive_json() == {"type": "options", **chosen}
+
+
+def test_drinking_from_something_that_is_not_found(client):
+    client.script.missed, client.video.saying = True, drinks
+    with client.websocket_connect("/monitor") as socket:
+        [track] = play(client, socket, 0, 6)[-1]["tracks"]
+        assert track["posture"]["state"] == "sitting"
+        [action] = [a for a in track["actions"] if a["kind"] == "drinking"]
+        assert (action["object"], action["category"]) == (None, None)
+        assert "video" in action["source"].split("+") and action["quality"] in ("weak", "fair")
+        assert ["In the pictures it looks like drinking", True] in action["signs"]
+        play(client, socket, 6, 11)
+    kept = only_session(client)
+    [drinking] = [a for a in kept["actions"] if a["kind"] == "drinking"]
+    assert drinking["object"] is None and "video" in drinking["source"]
+    assert 1500 <= drinking["ended_at"] - drinking["started_at"] <= 3500
+    told = [e for e in kept["events"] if e["kind"] in ("drinking_started", "drinking_finished")]
+    assert [e["detail"]["action"] for e in told] == [drinking["id"]] * 2
+
+
+def test_the_last_thing_somebody_did(client):
+    with client.websocket_connect("/monitor") as socket:
+        going = play(client, socket, 0, 6)[-1]["tracks"][0]
+        assert going["last_action"] is None  # it goes on
+        [track] = play(client, socket, 6, 11)[-1]["tracks"]
+        last = track["last_action"]
+    assert track["actions"] == [] and (last["kind"], last["category"]) == ("drinking", "bottle")
+    assert NOW + 6000 <= last["ended_at"] <= NOW + 7500 and 1.5 <= last["seconds"] <= 3
+
+
+def test_ways_of_recognising_can_be_switched_off_and_on(client):
+    client.script.missed, client.video.saying = True, drinks
+    ways = {"objects": True, "closer": True, "movement": True, "video": False}
+    with client.websocket_connect("/monitor") as socket:
+        options(socket, paths=ways)
+        seen = play(client, socket, 0, 11)
+        done = [a["kind"] for s in seen for track in s["tracks"] for a in track["actions"]]
+        assert "drinking" not in done
+        assert "video_ms" not in seen[-1]["metrics"] and not client.video.shown
+    # A new connection begins with all of them, and they can be switched while it goes on
+    with client.websocket_connect("/monitor") as socket:
+        seen = play(client, socket, 0, 6)[-1]
+        assert "drinking" in [a["kind"] for a in seen["tracks"][0]["actions"]]
+        assert "video_ms" in seen["metrics"]
+        options(socket, paths=ways)
+        seen = play(client, socket, 6, 6.2)[-1]
+        assert "drinking" not in [a["kind"] for a in seen["tracks"][0]["actions"]]
+
+
+def test_with_things_alone_it_is_what_it_was_before(client):
+    client.video.saying = drinks
+    alone = {"objects": True, "closer": False, "movement": False, "video": False}
+    with client.websocket_connect("/monitor") as socket:
+        options(socket, paths=alone)
+        play(client, socket, 0, 11)
+    kept = only_session(client)
+    assert {(a["kind"], a["source"]) for a in kept["actions"]} == {
+        ("holding", "rules"), ("drinking", "rules"),
+    }  # fmt: skip
+    assert [e["kind"] for e in kept["events"] if e["kind"] in DONE] == DONE
+
+
+def test_what_each_way_makes_of_somebody_only_when_asked_for(client):
+    client.video.saying = drinks
+    with client.websocket_connect("/monitor") as socket:
+        assert "paths" not in play(client, socket, 0, 5)[-1]["tracks"][0]
+        options(socket, diagnosis=True)
+        found = play(client, socket, 5, 6)[-1]["tracks"][0]["paths"]
+        assert found["rules"]["kind"] == "drinking" and found["rules"]["category"] == "bottle"
+        assert found["video"]["kind"] == "drinking" and found["video"]["sure"]
+        assert found["movement"] and found["watching"] and isinstance(found["missing"], list)
+        options(socket, diagnosis=False, skeleton=True)
+        [track] = play(client, socket, 6, 6.3)[-1]["tracks"]
+        assert "paths" not in track and len(track["pose"]["points"]) == 33
+
+
+def test_what_becomes_better_known_is_one_thing_in_the_history(client):
+    client.script.missed = True
+
+    def says(t):
+        if t < 4.6 or t > 7:
+            return {"drinking": 0.02}
+        return {"eating": 0.35, "drinking": 0.35} if t < 6 else {"drinking": 0.9}
+
+    client.video.saying = says
+    client.script.now = 0.0
+    with client.websocket_connect("/monitor") as socket:
+        first = [a["kind"] for a in play(client, socket, 0, 6)[-1]["tracks"][0]["actions"]]
+        assert first == ["hand_at_mouth"]
+        play(client, socket, 6, 11)
+    kept = only_session(client)
+    [action] = [a for a in kept["actions"] if a["kind"] in ("drinking", "hand_at_mouth")]
+    assert action["kind"] == "drinking"
+    told = [e for e in kept["events"] if (e["detail"] or {}).get("action") == action["id"]]
+    assert [e["kind"] for e in told] == ["hand_at_mouth", "drinking_started", "drinking_finished"]
+
+
+def test_without_the_video_model_everything_else_goes_on(tmp_path, monkeypatch):
+    def broken():
+        raise OSError("not downloaded, and there is no internet")
+
+    script = Script()
+    monkeypatch.setattr(
+        app_module,
+        "Monitor",
+        lambda **kw: Monitor(
+            load=lambda: script, human=lambda: (script, None, {}), hands=NoFingers,
+            video=lambda: VideoReader(broken, background=False), **kw,
+        ),
+    )  # fmt: skip
+    with TestClient(create_app(tmp_path)) as client:
+        client.script = script
+        assert client.get("/monitor").json()["human"]["video"] == "not_loaded"
+        with client.websocket_connect("/monitor") as socket:
+            seen = play(client, socket, 0, 6)[-1]
+            assert [a["kind"] for a in seen["tracks"][0]["actions"]] == ["drinking", "holding"]
+        human = client.get("/monitor").json()["human"]
+        assert human["video"] == "unavailable" and "no internet" in human["problems"]["video"]
 
 
 def test_a_camera_lost_in_the_middle_ends_it(client):
