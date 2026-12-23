@@ -12,15 +12,21 @@ Then send:
   camera stops or starts again, so that a gap in observations has a known cause. It is answered
   with a status message, as described in cvpipeline.scene, which also gives the room's
   `occupancy`.
-- A text message `{"options": {"skeleton": true}}` to have each person's body points sent with
-  later observations, or false to stop. It is answered with `{"type": "options", ...}`.
+- A text message `{"options": {...}}`, answered with `{"type": "options", ...}` and the same, for
+  the observations from then on. It has one or more of:
+    - `"skeleton": true` to have each person's body points sent, or false to stop;
+    - `"diagnosis": true` to have what each way of recognising makes of each person sent, as their
+      `paths`, or false to stop;
+    - `"paths": {"objects": true, "closer": true, "movement": true, "video": true}`, all four, for
+      which of those ways to use (cvpipeline.fusion.Paths). Every connection begins with all.
 
 Each frame is answered with an observation as described in cvpipeline.scene, with what
 cvpipeline.room adds: `session_id`, `room`, `tracks` and `events`, the things followed
 (`object_tracks`) and what is between them and people (`relationships`), and more `metrics`. A
-track's `actions` are what that person is doing now, beside their `posture`. Names are
-filled in here, as `name` (and `previous_name` in events) beside each person id. Frames are
-analysed in memory and never stored or logged; what happened is kept as history (history.py).
+track's `actions` are what that person is doing now, beside their `posture`, and `last_action`
+what they did last. Names are filled in here, as `name` (and `previous_name` in events) beside
+each person id. Frames are analysed in memory and never stored or logged; what happened is kept
+as history (history.py).
 
 One camera is watched at a time. A new connection takes over, and the one before is closed with
 TAKEN_OVER, so a forgotten window can't hold the camera or slow the computer down. Each
@@ -36,15 +42,19 @@ import sqlite3
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from threading import Lock
 
 import anyio
 import numpy as np
 from anyio import to_thread
 from cvpipeline import room as rooms
+from cvpipeline.classifier import Classifier
+from cvpipeline.closer import CloserLook
 from cvpipeline.faces import FaceReader
+from cvpipeline.fusion import Paths
 from cvpipeline.hands import HandReader
+from cvpipeline.interactions import Interactions
 from cvpipeline.pose import PoseEstimator
 from cvpipeline.room import Doorway, Room, Segment, Update
 from cvpipeline.scene import (
@@ -59,6 +69,7 @@ from cvpipeline.scene import (
     SceneDetector,
     camera_status,
 )
+from cvpipeline.video_actions import VideoReader
 from fastapi import WebSocket, WebSocketDisconnect
 
 from .history import Conflict, History, PersonNotFound
@@ -88,6 +99,9 @@ class Watch:
     cancel: anyio.CancelScope
     camera_status: str = "active"
     skeleton: bool = False  # send body points
+    diagnosis: bool = False  # and what each way of recognising what people do makes of them
+    paths: Paths = Paths()  # those that are switched on
+    doing: Interactions | None = None  # the room's, to switch them
     scene: Scene | None = None  # made once the detector is loaded
     room: Room | None = None  # made at the first frame, and again when a video goes back
     session: dict | None = None  # the room's session, as history keeps it
@@ -120,7 +134,11 @@ class Monitor:
         human: Callable[[], tuple] = load_human,
         history: History | None = None,
         hands: Callable[[], HandReader] = HandReader,
+        video: Callable[[], VideoReader] = VideoReader,
+        taught: Callable[[], Classifier | None] = lambda: None,
     ):
+        """`taught` gives the activities taught at home that are switched on, if any. It is asked
+        at every frame, so what is switched off or deleted isn't used again."""
         self._load = load
         self._load_human = human
         self.history = history
@@ -130,6 +148,8 @@ class Monitor:
         self._human = "not_loaded"  # "loaded" once tried; what loaded is in _pose and _faces
         self._problems: dict[str, str] = {}  # why a reader couldn't be loaded, by reader
         self._hands = hands()  # it loads its model when a hand is first near something
+        self._video = video()  # and this one when a hand first comes up
+        self._taught = taught
         self._gallery: dict | None = None  # enrolled faces, read again after a change
         self._names: dict[int, str] | None = None
         # One frame or change at a time: the models and the room can't share themselves.
@@ -189,7 +209,8 @@ class Monitor:
                 self._close_room(watch)
             if watch.room is None:
                 self._open_room(watch, observation.timestamp_ms)
-            update = watch.room.observe(observation, image, watch.skeleton)
+            watch.doing.paths, watch.doing.taught = watch.paths, self._taught()
+            update = watch.room.observe(observation, image, watch.skeleton, watch.diagnosis)
             self._save(watch, update)
             view = self._name(update.view, update.records)
             message = observation.to_dict()
@@ -243,6 +264,9 @@ class Monitor:
                 return delete()
             finally:
                 self._gallery = self._names = None
+
+    def stop(self) -> None:
+        self._video.close()
 
     def people_changed(self) -> None:
         """Someone was added, or their face enrolled or removed: read them again.
@@ -327,11 +351,15 @@ class Monitor:
             "human": {
                 "pose": _state(loaded, self._pose),
                 "faces": _state(loaded, self._faces),
-                "hands": "unavailable"
-                if self._hands.problem
-                else _state(self._hands.loaded, self._hands),
+                # Both optional, and loaded only once there is something for them to look at
+                "hands": _optional(self._hands),
+                "video": _optional(self._video),
                 "problems": self._problems
-                | ({"hands": self._hands.problem} if self._hands.problem else {}),
+                | {
+                    name: reader.problem
+                    for name, reader in (("hands", self._hands), ("video", self._video))
+                    if reader.problem
+                },
                 # How postures are read: the rules, then the learned model where they can't tell
                 "posture": "learned" if rooms.POSTURE_MODEL else "rules",
             },
@@ -357,14 +385,16 @@ class Monitor:
     def _open_room(self, watch: Watch, time_ms: int) -> None:
         session_id = uuid.uuid4().hex
         door = self.history.doorway(watch.camera_id) if self.history else None
+        watch.doing = Interactions(
+            self._hands, watch.paths, CloserLook(self._detector), self._video, self._taught()
+        )
         watch.room = Room(
             session_id,
             self._pose,
             self._faces,
             self._enrolled,
             Doorway(door) if door else None,
-            hands=self._hands,
-            interactions=True,
+            interactions=watch.doing,
         )
         watch.session = {
             "id": session_id,
@@ -380,7 +410,7 @@ class Monitor:
         if room is None:
             return
         self._save(watch, room.close(), ended=True)
-        watch.room = watch.view = None
+        watch.room = watch.view = watch.doing = None
         self._open.remove(watch)
         if watch.pending:
             log.error("Lost %d monitoring records the database would not take", len(watch.pending))
@@ -489,8 +519,9 @@ async def _serve(socket: WebSocket, monitor: Monitor, watch: Watch) -> tuple[int
         if message.get("text") is not None:
             kind, value = _message(message["text"])
             if kind == "options":
-                watch.skeleton = value
-                await socket.send_json({"type": "options", "skeleton": value})
+                for option, chosen in value.items():
+                    setattr(watch, option, Paths(**chosen) if option == "paths" else chosen)
+                await socket.send_json({"type": "options", **value})
             elif kind == "camera_status":
                 occupancy = await to_thread.run_sync(monitor.camera, watch, value)
                 reply = camera_status(watch.camera_id, value, _now_ms())
@@ -520,7 +551,7 @@ async def _serve(socket: WebSocket, monitor: Monitor, watch: Watch) -> tuple[int
 
 def _message(text: str) -> tuple[str | None, object]:
     """A camera status or options message, or (None, None) for anything else."""
-    if len(text) > 100:  # {"camera_status": "disconnected"} is 33
+    if len(text) > 200:  # every option there is comes to about 140
         return None, None
     try:
         message = json.loads(text)
@@ -532,16 +563,30 @@ def _message(text: str) -> tuple[str | None, object]:
     if status in CAMERA_STATUSES:
         return "camera_status", status
     options = message.get("options")
-    if isinstance(options, dict) and set(options) == {"skeleton"}:
-        if isinstance(options["skeleton"], bool):
-            return "options", options["skeleton"]
+    if isinstance(options, dict) and options and all(map(_option, options, options.values())):
+        return "options", options
     return None, None
+
+
+def _option(name: str, value) -> bool:
+    if name == "paths":
+        switches = {way.name for way in fields(Paths)}
+        return (
+            isinstance(value, dict)
+            and set(value) == switches
+            and all(isinstance(on, bool) for on in value.values())
+        )
+    return name in ("skeleton", "diagnosis") and isinstance(value, bool)
 
 
 def _state(loaded: bool, reader) -> str:
     if not loaded:
         return "not_loaded"
     return "loaded" if reader is not None else "unavailable"
+
+
+def _optional(reader: HandReader | VideoReader) -> str:
+    return "unavailable" if reader.problem else _state(reader.loaded, reader)
 
 
 def _now_ms() -> int:

@@ -53,7 +53,10 @@ CREATE TABLE IF NOT EXISTS clips (
     accepted INTEGER NOT NULL DEFAULT 0,
     quality TEXT,
     error TEXT,
-    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    -- The part that shows the activity, in seconds. Without them, all of it does.
+    starts REAL,
+    ends REAL
 );
 -- Only used when hosted; see accounts.py. Without a person, they are the owner's.
 CREATE TABLE IF NOT EXISTS links (
@@ -71,6 +74,13 @@ CREATE TABLE IF NOT EXISTS logins (
 CREATE INDEX IF NOT EXISTS clips_session ON clips (session_id);
 CREATE INDEX IF NOT EXISTS sessions_person ON sessions (person_id);
 """
+
+# Columns that older databases were created without. Older programs do without them.
+ADDED = (
+    ("sessions", "copying_id", "INTEGER REFERENCES people (id) ON DELETE CASCADE"),
+    ("clips", "starts", "REAL"),
+    ("clips", "ends", "REAL"),
+)
 
 CLIP_QUERY = """
 SELECT clips.*, sessions.person_id, sessions.activity_id,
@@ -117,12 +127,10 @@ class Store:
                 )
             db.executescript(SCHEMA)
             db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-            columns = {row["name"] for row in db.execute("PRAGMA table_info(sessions)")}
-            if "copying_id" not in columns:  # created before copying could be recorded
-                db.execute(
-                    "ALTER TABLE sessions ADD COLUMN copying_id INTEGER"
-                    " REFERENCES people (id) ON DELETE CASCADE"
-                )
+            for table, column, kind in ADDED:
+                columns = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+                if column not in columns:
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
@@ -337,6 +345,14 @@ class Store:
         with self.connect() as db:
             db.execute("UPDATE clips SET accepted = ? WHERE id = ?", (accepted, clip_id))
 
+    def set_interval(self, clip_id: int, interval: tuple[float, float] | None) -> None:
+        """Which part of a clip shows the activity, in seconds. None for all of it."""
+        with self.connect() as db:
+            db.execute(
+                "UPDATE clips SET starts = ?, ends = ? WHERE id = ?",
+                (*(interval or (None, None)), clip_id),
+            )
+
     def delete_clip(self, clip: dict) -> None:
         with self.connect() as db:
             db.execute("DELETE FROM clips WHERE id = ?", (clip["id"],))
@@ -374,6 +390,8 @@ def _clip(row: sqlite3.Row) -> dict:
     clip = dict(row)
     clip["accepted"] = bool(clip["accepted"])
     clip["quality"] = json.loads(clip["quality"]) if clip["quality"] else None
+    starts, ends = clip.pop("starts"), clip.pop("ends")
+    clip["interval"] = None if starts is None else [starts, ends]
     return clip
 
 

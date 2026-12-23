@@ -19,6 +19,7 @@ from cvpipeline.faces import (
     identify,
     similarity,
 )
+from cvpipeline.features import MIN_WINDOW
 from cvpipeline.landmarks import ClipLandmarks
 from fastapi import (
     Depends,
@@ -56,6 +57,7 @@ from .store import Store, exclusive
 from .training import Trainer
 
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60)]
+Seconds = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 
 
 class NewPerson(BaseModel):
@@ -87,7 +89,19 @@ class NewSession(BaseModel):
 
 
 class ClipReview(BaseModel):
-    accepted: bool
+    """What to change about a clip: whether it is used, and which part of it."""
+
+    accepted: bool = False
+    # From and to, in seconds, or null for all of it
+    interval: tuple[Seconds, Seconds] | None = None
+
+    @model_validator(mode="after")
+    def says_something(self):
+        if not self.model_fields_set:
+            raise ValueError("Say what to change")
+        if self.interval and self.interval[1] - self.interval[0] < MIN_WINDOW:
+            raise ValueError(f"The part that is used has to be at least {MIN_WINDOW} seconds long")
+        return self
 
 
 CAMERA = f"^{CAMERA_ID.pattern}$"  # patterns here find a match anywhere, unless anchored
@@ -127,7 +141,7 @@ def create_app(data_dir: Path = config.DATA_DIR, hosted: bool = False) -> FastAP
     trainer = Trainer(store, processor, data_dir / "model")
     history = History(store)
     household = HouseholdStore(store, data_dir)
-    monitor = Monitor(history=history)
+    monitor = Monitor(history=history, taught=lambda: trainer.taught)
     logging.getLogger().addHandler(diagnostics.errors)  # adding it again changes nothing
 
     @asynccontextmanager
@@ -137,6 +151,7 @@ def create_app(data_dir: Path = config.DATA_DIR, hosted: bool = False) -> FastAP
             household.start()
             processor.start()
             yield
+            monitor.stop()
             household.stop()
             processor.stop()
 
@@ -400,13 +415,18 @@ def create_app(data_dir: Path = config.DATA_DIR, hosted: bool = False) -> FastAP
 
     @app.patch("/clips/{clip_id}", dependencies=owner_only)
     def review_clip(clip_id: int, body: ClipReview, viewer: CurrentViewer):
-        get_ready_clip(clip_id, viewer)
-        store.set_accepted(clip_id, body.accepted)
+        clip = get_ready_clip(clip_id, viewer)
+        if "interval" in body.model_fields_set:
+            if body.interval and body.interval[1] > clip["quality"]["duration"] + 0.1:
+                raise HTTPException(422, "The clip is shorter than that")
+            store.set_interval(clip_id, body.interval)
+        if "accepted" in body.model_fields_set:
+            store.set_accepted(clip_id, body.accepted)
         return get_clip(clip_id, viewer)
 
     @app.delete("/clips/{clip_id}", status_code=204)
     def delete_clip(clip_id: int, viewer: CurrentViewer):
-        store.delete_clip(get_clip(clip_id, viewer))
+        trainer.delete_clip(get_clip(clip_id, viewer))
 
     @app.get("/clips/{clip_id}/video")
     def clip_video(clip_id: int, viewer: CurrentViewer):
@@ -441,6 +461,38 @@ def create_app(data_dir: Path = config.DATA_DIR, hosted: bool = False) -> FastAP
         if not trainer.start():
             raise HTTPException(409, "Training is already running")
         return trainer.status()
+
+    # Activities taught at home, for Monitor. Each training adds a version, and none is used until
+    # it is switched on.
+
+    @app.get("/activity-models", dependencies=owner_only)
+    def activity_models():
+        return trainer.versions()
+
+    @app.post("/activity-models/rollback", dependencies=owner_only)
+    def roll_back_activity_model():
+        trainer.roll_back()
+        return trainer.versions()
+
+    @app.post("/activity-models/{version_id}/activate", dependencies=owner_only)
+    def activate_activity_model(version_id: str, force: bool = False):
+        """`none` switches off whichever is in use. `force` uses one that failed its checks."""
+        try:
+            trainer.activate(version_id, force)
+        except FileNotFoundError as error:
+            raise HTTPException(404, "There is no such version") from error
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from error
+        return trainer.versions()
+
+    @app.delete("/activity-models/{version_id}", status_code=204, dependencies=owner_only)
+    def delete_activity_model(version_id: str):
+        try:
+            found = trainer.delete_version(version_id)
+        except ValueError as error:  # "none" isn't a version
+            raise HTTPException(409, "That can't be deleted") from error
+        if not found:
+            raise HTTPException(404, "There is no such version")
 
     def camera_allowed(socket: WebSocket) -> bool:
         # The check above only covers plain HTTP, and CORS doesn't apply to WebSockets at all.

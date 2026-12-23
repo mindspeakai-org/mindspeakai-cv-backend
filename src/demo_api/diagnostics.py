@@ -107,7 +107,7 @@ def checks(download: bool = False) -> list[dict]:
         )
     ]
     for name, ok, detail in doctor.checks(download):
-        found.append({"name": name, "ok": ok, "needed": True, "detail": detail})
+        found.append({"name": name, "ok": ok, "needed": doctor.needed(name), "detail": detail})
     home = str(Path.home())
     return [{**c, "detail": c["detail"].replace(home, "~")} for c in found]
 
@@ -173,6 +173,8 @@ def monitoring(store: Store, status: dict) -> dict:
         "detector": status["detector"],
         "pose": status["human"]["pose"],
         "faces": status["human"]["faces"],
+        "hands": status["human"]["hands"],
+        "video": status["human"]["video"],
         "watching": now
         and {
             key: now[key]
@@ -221,7 +223,11 @@ def report(store: Store, monitor, household) -> dict:
         "versions": versions(),
         # Whether each setting was changed; not its value, which can be a folder or an address
         "settings_changed": [name for name in SETTINGS if name in os.environ],
-        "models": {n: MODELS[n][1][:12] for n in doctor.NEEDED if model_path(n).exists()},
+        "models": {
+            name: MODELS[name][1][:12]
+            for name in (*doctor.NEEDED, *doctor.OPTIONAL)
+            if model_path(name).exists()
+        },
         "database": database(store),
         "monitoring": monitoring(store, status),
         "dataset": dataset(household),
