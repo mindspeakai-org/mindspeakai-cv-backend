@@ -33,8 +33,8 @@ from .store import SCHEMA_VERSION, Store
 
 PACKAGES = ("demo-api", "cvpipeline", "fastapi", "uvicorn", "opencv-python-headless", "mediapipe",
             "numpy", "scikit-learn")  # fmt: skip
-SETTINGS = ("MONITOR_DETECTOR_SCHEDULE", "CVPIPELINE_GLES", "CVPIPELINE_MODELS", "DEMO_DATA_DIR",
-            "DEMO_ORIGINS")  # fmt: skip
+SETTINGS = ("MONITOR_DETECTOR", "MONITOR_DETECTOR_SCHEDULE", "CVPIPELINE_GLES", "CVPIPELINE_MODELS",
+            "DEMO_DATA_DIR", "DEMO_ORIGINS")  # fmt: skip
 ROOT = Path(__file__).parents[3]  # the repository holding backend, frontend and pipeline
 # What two people at about 10 frames a second took on the project's laptop, rounded down.
 CORES, MEMORY_GB, DISK_GB = 4, 4, 5

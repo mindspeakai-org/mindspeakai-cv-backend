@@ -1,8 +1,8 @@
 """Train the activity and style models in the background and keep the current ones ready.
 
 Those of the Live page are replaced each time. What the Monitor page is to recognise is taught from
-the same clips, but kept as versions (cvpipeline.custom), and none is used until the owner switches
-it on.
+the same clips, shown to the video model as that page shows it somebody, and kept as versions
+(cvpipeline.custom). None is used until the owner switches it on.
 """
 
 import json
@@ -19,6 +19,7 @@ from cvpipeline.classifier import Classifier, Example, TrainingError
 from cvpipeline.features import clip_windows
 from cvpipeline.landmarks import ClipLandmarks
 from cvpipeline.style import Copy, StyleModel, train_styles
+from cvpipeline.video_actions import VideoModel
 
 from .processing import Processor
 from .store import Store
@@ -44,7 +45,7 @@ class Trainer:
         self.info: dict | None = None
         self._load()
         self.activities = custom.ActivityModels(folder.with_name("activity_models"))
-        self.taught: Classifier | None = None  # what Monitor uses of them
+        self.taught: custom.Activities | None = None  # what Monitor uses of them
         self.taught_problem: str | None = None  # why it can't, though one is switched on
         self._take_up()
 
@@ -174,14 +175,8 @@ class Trainer:
                     )
                     copies.setdefault(clip["activity"], []).append(copy)
             style, style_reports, left_out = train_styles(by_activity, copies)
-            for_monitor = [
-                custom.example(
-                    found, clip["activity"], clip["session_id"], clip["kind"] == "background"
-                )
-                for clip, found in zip(clips, landmarks, strict=True)
-            ]
             try:
-                taught = custom.teach(for_monitor)
+                taught = custom.teach(self._seen(clips))
             except TrainingError as problem:  # it needs more of a clip than the Live page does
                 taught, error = None, f"Nothing was taught for the Monitor page. {problem}"
             info = {
@@ -224,6 +219,31 @@ class Trainer:
         """The part of a clip that shows the activity."""
         found = ClipLandmarks.load(self.store.folder(clip) / "landmarks.npz")
         return found.between(*clip["interval"]) if clip["interval"] else found
+
+    def _seen(self, clips: list[dict]) -> list[Example]:
+        """The clips as the Monitor page learns from them: what the video model makes of each.
+        Raises TrainingError if that model can't be had."""
+        try:
+            model = VideoModel()
+        except Exception as problem:
+            log.exception("Could not load the video model to teach with")
+            raise TrainingError("The video model could not be loaded") from problem
+        found = []
+        for clip in clips:
+            folder = self.store.folder(clip)
+            whole = ClipLandmarks.load(folder / "landmarks.npz")
+            found.append(
+                custom.example(
+                    folder / "video.mp4",
+                    whole,
+                    clip["interval"],
+                    clip["activity"],
+                    clip["session_id"],
+                    clip["kind"] == "background",
+                    model,
+                )  # fmt: skip
+            )
+        return found
 
     def _save(self, models: Models, info: dict) -> None:
         """Swap in the whole folder, so a model never sits next to another model's report."""

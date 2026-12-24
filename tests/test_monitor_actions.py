@@ -167,6 +167,17 @@ def test_saying_later_who_it_was_names_what_they_did(client):
     kept = only_session(client)
     assert {a["name"] for a in kept["actions"]} == {"Rahul"}
     assert {e["name"] for e in kept["events"] if e["kind"] in DONE} == {"Rahul"}
+    # and it is remembered of them: what, how often, for how long and with which hand
+    memory = client.get(f"/people/{person}/memory").json()
+    done = {(d["kind"], d["category"]): d for d in memory["actions"]}
+    assert set(done) == {("drinking", "bottle"), ("holding", "bottle")}
+    drinking = done[("drinking", "bottle")]
+    assert (drinking["times"], drinking["sessions"]) == (1, 1)
+    assert (drinking["hand"], drinking["hand_times"], drinking["hand_known"]) == ("left", 1, 1)
+    assert 1.5 <= drinking["usual_seconds"] == drinking["seconds"] <= 3
+    [drink] = [a for a in kept["actions"] if a["kind"] == "drinking"]
+    assert drinking["last"] == drink["ended_at"]
+    assert client.get(f"/people/{person}/memory?source=video").json()["actions"] == []
     # and deleting them deletes it, leaving no trace of what they did
     client.delete(f"/people/{person}")
     kept = only_session(client)

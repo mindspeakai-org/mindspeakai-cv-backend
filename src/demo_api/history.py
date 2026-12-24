@@ -16,8 +16,10 @@ session is deleted, or, for a person, when they are deleted.
 import json
 import time
 import uuid
+from collections import Counter
 from dataclasses import asdict
 from datetime import date, datetime, timedelta
+from statistics import median
 from zoneinfo import ZoneInfo
 
 from cvpipeline.posture import POSTURES
@@ -506,6 +508,17 @@ class History:
                 (person_id, source),
             ).fetchall()
             intervals = {row["id"]: dict(row) for row in rows}
+            actions = db.execute(
+                """
+                SELECT actions.kind, actions.category, actions.hand, actions.started_at,
+                    actions.ended_at, segments.session_id
+                FROM monitor_actions AS actions
+                JOIN monitor_segments AS segments ON segments.id = actions.segment_id
+                JOIN monitor_sessions AS sessions ON sessions.id = segments.session_id
+                WHERE segments.person_id = ? AND sessions.source = ?
+                """,
+                (person_id, source),
+            ).fetchall()
             if live:
                 for interval, who in live["postures"]:
                     if who == person_id:
@@ -539,6 +552,7 @@ class History:
             else None,
             "visits": len(seen),
             **_totals(intervals.values()),
+            "actions": _done(actions, source),
             "sessions": told[:MAX_REMEMBERED],
         }
 
@@ -677,6 +691,37 @@ def _totals(intervals) -> dict:
         "seconds": {posture: round(value, 1) for posture, value in seconds.items()},
         "observed_seconds": round(sum(seconds.values()), 1),
     }
+
+
+def _done(actions, source: str) -> list[dict]:
+    """What somebody did, by what it was and the kind of thing it was done with, the most often
+    first: how many times, for how long, and how they usually go about it. That is worked out from
+    the actions as they are kept, so it changes when who somebody was is corrected."""
+    kinds: dict[tuple, list] = {}
+    for row in actions:
+        kinds.setdefault((row["kind"], row["category"]), []).append(row)
+    found = []
+    for (kind, category), rows in kinds.items():
+        seconds = [(row["ended_at"] - row["started_at"]) / 1000 for row in rows]
+        hands = Counter(row["hand"] for row in rows if row["hand"])
+        [(hand, with_it)] = hands.most_common(1) or [(None, 0)]
+        found.append(
+            {
+                "kind": kind,
+                "category": category,
+                "times": len(rows),
+                "seconds": round(sum(seconds), 1),
+                "usual_seconds": round(median(seconds), 1),
+                # The hand it was mostly done with, of the times a hand was told
+                "hand": hand,
+                "hand_times": with_it,
+                "hand_known": sum(hands.values()),
+                "sessions": len({row["session_id"] for row in rows}),
+                # Times in different videos can't be put in order
+                "last": max(row["ended_at"] for row in rows) if source == "camera" else None,
+            }
+        )
+    return sorted(found, key=lambda done: (-done["times"], -done["seconds"], done["kind"]))
 
 
 def _session(row) -> dict:

@@ -22,7 +22,8 @@ Then send:
 
 Each frame is answered with an observation as described in cvpipeline.scene, with what
 cvpipeline.room adds: `session_id`, `room`, `tracks` and `events`, the things followed
-(`object_tracks`) and what is between them and people (`relationships`), and more `metrics`. A
+(`object_tracks`), which of the `objects` are of kinds that aren't (`others`), what is between
+things and people (`relationships`), and more `metrics`. A
 track's `actions` are what that person is doing now, beside their `posture`, and `last_action`
 what they did last. Names are filled in here, as `name` (and `previous_name` in events) beside
 each person id. Frames are analysed in memory and never stored or logged; what happened is kept
@@ -32,6 +33,16 @@ One camera is watched at a time. A new connection takes over, and the one before
 TAKEN_OVER, so a forgotten window can't hold the camera or slow the computer down. Each
 connection is a new monitoring session, which inherits nothing from the one before; so is a
 video that jumps back (sought or started again).
+
+`&inspect=1` is for the Object Inspector, which tries out how things are recognised and leaves
+nothing behind: nobody is recognised, what people do isn't followed further than their hands, and
+nothing is kept as history. It doesn't end monitoring by itself: while a camera is being monitored
+the connection is refused with IN_USE, unless it says `&takeover=1`. Its observations also have an
+`inspection` (cvpipeline.room): what became of every object detected, and where it was looked
+closer. Besides the options above it takes `"way"`: `"whole"` to go by the whole picture alone,
+`"hands"` by closer looks at hands alone, or `"both"`, which is how monitoring does it. And it
+takes a text message `{"look": true}`, answered with `{"type": "look"}`, to have everything looked
+at closer now.
 """
 
 import json
@@ -49,8 +60,8 @@ import anyio
 import numpy as np
 from anyio import to_thread
 from cvpipeline import room as rooms
-from cvpipeline.classifier import Classifier
 from cvpipeline.closer import CloserLook
+from cvpipeline.custom import Activities
 from cvpipeline.faces import FaceReader
 from cvpipeline.fusion import Paths
 from cvpipeline.hands import HandReader
@@ -61,6 +72,7 @@ from cvpipeline.scene import (
     CAMERA_STATUSES,
     DEFAULT_DETECTOR,
     DETECTORS,
+    OPERATING,
     SCHEDULES,
     DetectorError,
     DetectorScheduler,
@@ -79,9 +91,12 @@ log = logging.getLogger(__name__)
 
 BAD_REQUEST = 4400  # the same as a bad frame: the client sent something it shouldn't
 TAKEN_OVER = 4409
+IN_USE = 4423  # a camera is being monitored, and inspecting things would end that
 UNAVAILABLE = 1011
 CAMERA_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 SOURCES = ("camera", "video")
+WAYS = ("whole", "hands", "both")  # of finding things, in the Object Inspector
+MODES = ("9d", "9e")  # comparison toggle: existing 9D rules vs Phase 9E probabilistic/scene-cut
 BACKWARDS_MS = 1000  # a video that goes back further than this was sought or started again
 MAX_PENDING = 10_000  # records kept to save again after the database failed
 # A frame that waited longer than this for the models to load is old by the time it's analysed:
@@ -110,6 +125,19 @@ class Watch:
     last_at: int | None = None  # when the last observation was made, ms since the epoch
     frames: int = field(default=0)
     pending: list = field(default_factory=list)  # records the database didn't take yet
+    inspecting: bool = False  # the Object Inspector: nothing of it is kept
+    way: str = "both"  # and which of WAYS it goes by
+    mode: str = "9d"  # "9d" (baseline) or "9e" (probabilistic objects + scene cuts)
+
+
+def chosen_detector() -> str:
+    """The one MONITOR_DETECTOR names, if it has limits of its own for people; else the usual."""
+    name = os.environ.get("MONITOR_DETECTOR", DEFAULT_DETECTOR)
+    return name if name in OPERATING else DEFAULT_DETECTOR
+
+
+def load_detector() -> SceneDetector:
+    return SceneDetector(chosen_detector())
 
 
 def load_human() -> tuple[PoseEstimator | None, FaceReader | None, dict[str, str]]:
@@ -130,12 +158,12 @@ class Monitor:
 
     def __init__(
         self,
-        load=SceneDetector,
+        load: Callable[[], SceneDetector] = load_detector,
         human: Callable[[], tuple] = load_human,
         history: History | None = None,
         hands: Callable[[], HandReader] = HandReader,
         video: Callable[[], VideoReader] = VideoReader,
-        taught: Callable[[], Classifier | None] = lambda: None,
+        taught: Callable[[], Activities | None] = lambda: None,
     ):
         """`taught` gives the activities taught at home that are switched on, if any. It is asked
         at every frame, so what is switched off or deleted isn't used again."""
@@ -159,12 +187,25 @@ class Monitor:
         self._open: list[Watch] = []
         self.saves = 0  # database writes, for measuring
 
-    def begin(self, camera_id: str, source: str, cancel: anyio.CancelScope) -> Watch:
+    @property
+    def monitoring(self) -> bool:
+        """Whether a camera is being monitored, and not only things inspected."""
+        return self.watch is not None and not self.watch.inspecting
+
+    def begin(
+        self, camera_id: str, source: str, cancel: anyio.CancelScope, inspecting: bool = False
+    ) -> Watch:
         """Start watching, taking over from any other connection."""
         if self.watch:
             self.watch.cancel.cancel()
-        self.watch = Watch(camera_id, source, _now_ms(), cancel)
+        self.watch = Watch(camera_id, source, _now_ms(), cancel, inspecting=inspecting)
         return self.watch
+
+    def look(self, watch: Watch) -> None:
+        """Have everything looked at closer now."""
+        with self._lock:
+            if watch.doing is not None:
+                watch.doing.look_now()
 
     def end(self, watch: Watch) -> None:
         """Run in a worker thread when a connection ends: its session ends at its last frame."""
@@ -209,12 +250,26 @@ class Monitor:
                 self._close_room(watch)
             if watch.room is None:
                 self._open_room(watch, observation.timestamp_ms)
-            watch.doing.paths, watch.doing.taught = watch.paths, self._taught()
-            update = watch.room.observe(observation, image, watch.skeleton, watch.diagnosis)
+            if watch.inspecting:
+                watch.doing.paths = Paths(closer=watch.way != "whole", movement=False, video=False)
+                watch.doing.whole, watch.doing.eager = watch.way != "hands", watch.way == "hands"
+            else:
+                watch.doing.paths, watch.doing.taught = watch.paths, self._taught()
+            update = watch.room.observe(
+                observation, image, watch.skeleton, watch.diagnosis, watch.inspecting
+            )
             self._save(watch, update)
             view = self._name(update.view, update.records)
             message = observation.to_dict()
             message["metrics"].update(view.pop("metrics"))
+            if watch.inspecting:
+                view["inspection"] |= {
+                    "way": watch.way,
+                    "detector": {
+                        "model": self._detector.model,
+                        "input_size": self._detector.input_size,
+                    },
+                }
             watch.view = view
             return observation, message | view
 
@@ -303,7 +358,7 @@ class Monitor:
         """What the camera (or video) being watched is in the middle of, for totals."""
         with self._lock:
             watch = self.watch
-            if watch is None or watch.room is None or watch.source != source:
+            if not self.monitoring or watch.room is None or watch.source != source:
                 return None
             postures, room = watch.room.ongoing()
             return {
@@ -317,7 +372,7 @@ class Monitor:
         """Who is here, who probably is, and who came and went, in the session being watched."""
         with self._lock:
             watch = self.watch
-            if watch is None or watch.view is None or self.history is None:
+            if not self.monitoring or watch.view is None or self.history is None:
                 return None
             found = self.history.presence(watch.room.session_id, watch.room.last_ms)
             tracks = watch.view["tracks"]
@@ -343,8 +398,8 @@ class Monitor:
         loaded = self._human == "loaded"
         return {
             "detector": {
-                "model": detector.model if detector else DEFAULT_DETECTOR,
-                "input_size": detector.input_size if detector else DETECTORS[DEFAULT_DETECTOR],
+                "model": detector.model if detector else chosen_detector(),
+                "input_size": detector.input_size if detector else DETECTORS[chosen_detector()],
                 "loaded": detector is not None,
                 "schedule": os.environ.get("MONITOR_DETECTOR_SCHEDULE", "always"),
             },
@@ -368,6 +423,7 @@ class Monitor:
             else {
                 "camera_id": watch.camera_id,
                 "source": watch.source,
+                "inspecting": watch.inspecting,
                 "camera_status": watch.camera_status,
                 "started_at": watch.started_at,
                 "frames": watch.frames,
@@ -384,18 +440,25 @@ class Monitor:
 
     def _open_room(self, watch: Watch, time_ms: int) -> None:
         session_id = uuid.uuid4().hex
-        door = self.history.doorway(watch.camera_id) if self.history else None
-        watch.doing = Interactions(
-            self._hands, watch.paths, CloserLook(self._detector), self._video, self._taught()
-        )
+        kept = self.history if not watch.inspecting else None
+        door = kept.doorway(watch.camera_id) if kept else None
+        closer = CloserLook(self._detector)
+        if watch.inspecting:
+            watch.doing = Interactions(self._hands, watch.paths, closer)
+        else:
+            watch.doing = Interactions(
+                self._hands, watch.paths, closer, self._video, self._taught()
+            )
         watch.room = Room(
             session_id,
             self._pose,
-            self._faces,
+            None if watch.inspecting else self._faces,
             self._enrolled,
             Doorway(door) if door else None,
             interactions=watch.doing,
+            scene_cut=watch.mode == "9e",
         )
+        watch.doing.items.probabilistic = watch.mode == "9e"
         watch.session = {
             "id": session_id,
             "camera_id": watch.camera_id,
@@ -415,7 +478,7 @@ class Monitor:
         if watch.pending:
             log.error("Lost %d monitoring records the database would not take", len(watch.pending))
             watch.pending = []
-        if self.history is not None:
+        if self.history is not None and not watch.inspecting:
             try:
                 self.history.expire()
             except sqlite3.Error:
@@ -424,6 +487,8 @@ class Monitor:
     def _save(self, watch: Watch, update: Update, ended: bool = False) -> None:
         """Keep a room's records. If the database fails, they are tried again next time."""
         if self.history is None or watch.room is None or watch.room.last_ms is None:
+            return
+        if watch.inspecting:
             return
         records = watch.pending + update.records
         if not records and not ended:
@@ -490,11 +555,15 @@ async def run_monitor(socket: WebSocket, monitor: Monitor) -> None:
     if not CAMERA_ID.fullmatch(camera_id) or source not in SOURCES:
         await socket.close(BAD_REQUEST, "Unknown camera or source")
         return
+    inspecting = socket.query_params.get("inspect") == "1"
+    if inspecting and monitor.monitoring and socket.query_params.get("takeover") != "1":
+        await socket.close(IN_USE, "A camera is being monitored. Inspecting would end that")
+        return
 
     problem = None
     try:
         with anyio.CancelScope() as cancel:
-            watch = monitor.begin(camera_id, source, cancel)
+            watch = monitor.begin(camera_id, source, cancel, inspecting)
             try:
                 problem = await _serve(socket, monitor, watch)
             finally:
@@ -502,7 +571,7 @@ async def run_monitor(socket: WebSocket, monitor: Monitor) -> None:
                 with anyio.CancelScope(shield=True):
                     await to_thread.run_sync(monitor.end, watch)
         if cancel.cancelled_caught:
-            problem = (TAKEN_OVER, "Monitoring continued in another window")
+            problem = (TAKEN_OVER, "The camera is now used by another window")
         if problem:
             await socket.close(*problem)
     except WebSocketDisconnect:
@@ -517,11 +586,16 @@ async def _serve(socket: WebSocket, monitor: Monitor, watch: Watch) -> tuple[int
             return None
 
         if message.get("text") is not None:
-            kind, value = _message(message["text"])
+            kind, value = _message(message["text"], watch.inspecting)
             if kind == "options":
                 for option, chosen in value.items():
                     setattr(watch, option, Paths(**chosen) if option == "paths" else chosen)
+                if "mode" in value and watch.doing is not None:
+                    watch.doing.items.probabilistic = watch.mode == "9e"
                 await socket.send_json({"type": "options", **value})
+            elif kind == "look":
+                await to_thread.run_sync(monitor.look, watch)
+                await socket.send_json({"type": "look"})
             elif kind == "camera_status":
                 occupancy = await to_thread.run_sync(monitor.camera, watch, value)
                 reply = camera_status(watch.camera_id, value, _now_ms())
@@ -549,8 +623,8 @@ async def _serve(socket: WebSocket, monitor: Monitor, watch: Watch) -> tuple[int
         await socket.send_json(reply)
 
 
-def _message(text: str) -> tuple[str | None, object]:
-    """A camera status or options message, or (None, None) for anything else."""
+def _message(text: str, inspecting: bool = False) -> tuple[str | None, object]:
+    """A camera status, options or look message, or (None, None) for anything else."""
     if len(text) > 200:  # every option there is comes to about 140
         return None, None
     try:
@@ -562,13 +636,25 @@ def _message(text: str) -> tuple[str | None, object]:
     status = message.get("camera_status")
     if status in CAMERA_STATUSES:
         return "camera_status", status
+    if inspecting and message.get("look") is True:
+        return "look", True
     options = message.get("options")
-    if isinstance(options, dict) and options and all(map(_option, options, options.values())):
+    if (
+        isinstance(options, dict)
+        and options
+        and all(_option(name, value, inspecting) for name, value in options.items())
+    ):
         return "options", options
     return None, None
 
 
-def _option(name: str, value) -> bool:
+def _option(name: str, value, inspecting: bool) -> bool:
+    if name == "way":
+        return inspecting and isinstance(value, str) and value in WAYS
+    if name == "mode":
+        return isinstance(value, str) and value in MODES
+    if inspecting and name != "skeleton":
+        return False
     if name == "paths":
         switches = {way.name for way in fields(Paths)}
         return (

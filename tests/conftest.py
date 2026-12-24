@@ -8,13 +8,32 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-from demo_api import config
+from demo_api import config, training
 from demo_api.app import create_app
 
 config.OWN_HOSTS.add("testserver")  # what TestClient calls this computer
 
 # The pipeline's made-up people, and its stand-ins for models
 sys.path.append(str(Path(cvpipeline.__file__).parents[2] / "tests"))
+
+
+def as_recorded(video, clip, part, label, session, background, model):
+    """A clip as the video model might have answered to it: each activity in its own corner of its
+    600 answers, twice for every second of the clip."""
+    from acting import answered
+    from cvpipeline.classifier import Example
+
+    assert video.name == "video.mp4" and clip.frames and model == "the video model"
+    seconds = part[1] - part[0] if part else clip.duration
+    return Example(label, session, answered(label, session, round(2 * seconds)), background)
+
+
+@pytest.fixture(autouse=True)
+def no_video_model(monkeypatch):
+    """Clips made up for tests are body points without a video. So what the video model answers to
+    them is made up too, and the real one is never loaded, or fetched, to teach with."""
+    monkeypatch.setattr(training, "VideoModel", lambda: "the video model")
+    monkeypatch.setattr(training.custom, "example", as_recorded)
 
 
 @pytest.fixture

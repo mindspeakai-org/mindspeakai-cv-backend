@@ -4,3 +4,21 @@ __pycache__/
 .ruff_cache/
 # Recordings of real people: never commit
 /data/
+
+# Keep videos local, including camera files with uppercase extensions.
+*.[mM][pP]4
+*.[wW][eE][bB][mM]
+*.[mM][oO][vV]
+*.[mM][kK][vV]
+*.[aA][vV][iI]
+*.[mM]4[vV]
+*.[mM][pP][eE][gG]
+*.[mM][pP][gG]
+*.[wW][mM][vV]
+*.[fF][lL][vV]
+*.3[gG][pP]
+*.[mM][tT][sS]
+*.[mM]2[tT][sS]
+*.[oO][gG][vV]
+*.[mM][jJ][pP][eE][gG]
+*.[vV][oO][bB]

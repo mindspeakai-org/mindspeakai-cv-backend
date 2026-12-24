@@ -1,7 +1,9 @@
 """Activities taught at home, for Monitor: from recorded clips to what it says of whoever does them.
 
 The people are made up, and so is the camera: a stand-in shows the points of a clip that nothing
-was taught with. How well this works with real people isn't tested here.
+was taught with. So is what the video model answers, of the clips (`conftest.as_recorded`) and of
+the camera alike: each activity in its own corner of its 600 answers. How well this works with real
+people isn't tested here.
 """
 
 import json
@@ -12,12 +14,13 @@ from contextlib import contextmanager
 import cv2
 import numpy as np
 import pytest
+from acting import Pictures, answered
 from cvpipeline.pose import Pose
 from cvpipeline.scene import Detection
 from fastapi.testclient import TestClient
 from movement import person
 from test_model import QUALITY, record, train, wait
-from test_monitor import NOW, NoPictures, frame
+from test_monitor import NOW, frame
 from test_monitor_actions import NoFingers
 
 from demo_api import app as app_module
@@ -26,7 +29,8 @@ from demo_api.app import create_app
 from demo_api.monitor import Monitor
 from demo_api.store import Store
 
-WAVING = "Waving goodbye"
+WAVING, STILL = "Waving goodbye", "Sitting still"
+SHOWS = {"wave": WAVING, "still": STILL}  # what each made-up movement is recorded as
 
 
 class Film:
@@ -34,7 +38,7 @@ class Film:
 
     model, input_size, min_confidence, weak_people = "fake", 512, 0.35, 0.1
     weak_objects = 0.2
-    clip, now = person("still"), 0.0
+    clip, move, now = person("still"), "still", 0.0
 
     @property
     def points(self):
@@ -60,8 +64,18 @@ def recordings(tmp_path_factory):
     store = Store(folder)
     sam = store.add_person("Sam")["id"]
     record(store, sam, store.add_activity(WAVING, "action")["id"], "wave")
-    record(store, sam, store.add_activity("Sitting still", "background")["id"], "still")
+    record(store, sam, store.add_activity(STILL, "background")["id"], "still")
     return folder
+
+
+class Answering(Pictures):
+    """The video model, answering of whoever the camera shows as it did of the clips of that."""
+
+    def __init__(self, film):
+        super().__init__({}, lambda who, t: answered(SHOWS[film.move], round(10 * t), 1)[0])
+
+    def close(self):
+        pass
 
 
 @pytest.fixture
@@ -69,11 +83,12 @@ def opened(recordings, tmp_path, monkeypatch):
     """Open the home those are of, with a camera. It can be closed, and opened again."""
     shutil.copytree(recordings, tmp_path, dirs_exist_ok=True)
     film = Film()
+    pictures = lambda: Answering(film)  # noqa: E731
     monkeypatch.setattr(
         app_module,
         "Monitor",
         lambda **kw: Monitor(
-            load=lambda: film, human=lambda: (film, None, {}), hands=NoFingers, video=NoPictures,
+            load=lambda: film, human=lambda: (film, None, {}), hands=NoFingers, video=pictures,
             **kw,
         ),
     )  # fmt: skip
@@ -96,7 +111,7 @@ def home(opened):
 
 def watch(client, move, seconds=6, fps=8, seed=4321):
     """What was told while someone did something in front of the camera."""
-    client.film.clip = person(move, seconds=seconds, seed=seed)
+    client.film.clip, client.film.move = person(move, seconds=seconds, seed=seed), move
     told = {}
     with client.websocket_connect("/monitor") as socket:
         for i in range(seconds * fps):
@@ -134,13 +149,13 @@ def test_an_activity_from_the_recordings_to_the_monitor_page_and_off_it_again(ho
 
     assert switch_on(home, first["version_id"]).json()["active_version"] == first["version_id"]
     told = watch(home, "wave")[("custom", WAVING)]
-    assert (told["quality"], told["source"], told["object"]) == ("fair", "movement", None)
+    assert (told["quality"], told["source"], told["object"]) == ("fair", "video", None)
     assert ("custom", WAVING) not in watch(home, "still")
     # It is kept as history, as other things people do are
     session = home.get("/monitor/sessions").json()
     kept = [home.get(f"/monitor/sessions/{s['id']}").json() for s in session]
     [action] = [a for k in kept for a in k["actions"] if a["kind"] == "custom"]
-    assert (action["category"], action["source"]) == (WAVING, "movement")
+    assert (action["category"], action["source"]) == (WAVING, "video")
     [event] = [e for k in kept for e in k["events"] if e["kind"] == "custom"]
     assert event["detail"]["category"] == WAVING
 
@@ -158,7 +173,7 @@ def test_an_activity_from_the_recordings_to_the_monitor_page_and_off_it_again(ho
 
 def test_switching_one_off_counts_at_once(home):
     switch_on(home, taught(home)["version_id"])
-    home.film.clip = person("wave", seconds=8, seed=4321)
+    home.film.clip, home.film.move = person("wave", seconds=8, seed=4321), "wave"
     seen = None
     with home.websocket_connect("/monitor") as socket:
         for i in range(56):
@@ -202,11 +217,22 @@ def test_what_is_switched_on_still_is_after_a_restart_unless_it_is_damaged(opene
     with opened() as home:
         assert versions(home)["active_version"] == version and versions(home)["problem"] is None
         assert ("custom", WAVING) in watch(home, "wave")
-    (tmp_path / "activity_models" / version / "model.joblib").write_bytes(b"\x80broken")
+    (tmp_path / "activity_models" / version / "model.json").write_text('{"head": {"broken')
     with opened() as home:  # it says so, and monitoring goes on without it
         assert "damaged" in versions(home)["problem"]
         assert ("custom", WAVING) not in watch(home, "wave")
         assert switch_on(home, "none").json()["problem"] is None
+
+
+def test_without_the_video_model_nothing_is_taught_for_monitor_and_that_is_said(home, monkeypatch):
+    def broken():
+        raise RuntimeError("no such file")
+
+    monkeypatch.setattr(training, "VideoModel", broken)
+    status = train(home)
+    assert "Nothing was taught for the Monitor page" in status["error"]
+    assert "video model could not be loaded" in status["error"]
+    assert status["report"] is not None and versions(home)["versions"] == []  # Live has its own
 
 
 # Deleting
@@ -281,16 +307,15 @@ def test_only_the_marked_part_of_a_clip_is_learned_from(home, monkeypatch):
     changed = review(home, clip["id"], interval=[1.0, 4.5]).json()
     assert changed["interval"] == [1.0, 4.5] and changed["accepted"]  # as it was
     assert home.get("/model").json()["out_of_date"]
-    lengths = []
-    example = training.custom.example
+    parts, example = [], training.custom.example
 
-    def noting(landmarks, *rest):
-        lengths.append(landmarks.duration)
-        return example(landmarks, *rest)
+    def noting(video, landmarks, part, *rest):
+        parts.append((landmarks.duration, part))  # all of the clip, and which part of it to watch
+        return example(video, landmarks, part, *rest)
 
     monkeypatch.setattr(training.custom, "example", noting)
     taught(home)
-    assert sorted(lengths)[0] == 3.5 and sorted(lengths)[1:] == [5.0] * 11
+    assert sorted(parts, key=str) == [(5.0, None)] * 11 + [(5.0, [1.0, 4.5])]
     # and all of it again
     assert review(home, clip["id"], interval=None).json()["interval"] is None
     assert not review(home, clip["id"], accepted=False).json()["accepted"]
@@ -311,7 +336,7 @@ def test_a_report_made_to_be_shared_does_not_name_activities(home):
     watch(home, "wave")
     report = home.get("/diagnostics").json()
     assert WAVING not in json.dumps(report) and "Sam" not in json.dumps(report)
-    assert report["monitoring"]["video"] == "not_loaded"
+    assert report["monitoring"]["video"] == "loaded"
 
 
 def test_the_film_shows_what_it_should():

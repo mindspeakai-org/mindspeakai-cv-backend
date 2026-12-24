@@ -50,6 +50,7 @@ from .accounts import (
 )
 from .history import Conflict, History, PersonNotFound
 from .household import HouseholdStore, build_household_router
+from .inspector import build_inspector_router
 from .live import points, run_live
 from .monitor import CAMERA_ID, Monitor, run_monitor
 from .processing import Processor
@@ -605,6 +606,7 @@ def create_app(data_dir: Path = config.DATA_DIR, hosted: bool = False) -> FastAP
         await run_monitor(socket, monitor)
 
     app.include_router(build_household_router(household, monitor, owner_only))
+    app.include_router(build_inspector_router(store, owner_only))
 
     return app
 

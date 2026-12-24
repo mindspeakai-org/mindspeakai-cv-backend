@@ -92,7 +92,8 @@ Sessions matter later: training must hold out whole sessions to measure accuracy
 - `POST /model/train` trains on every accepted clip, after any clips still being processed.
   `GET /model` gives progress, the accuracy report, and whether clips have changed since.
 - Training also learns each person's style for activities that 2 or more people have recorded.
-- The same button teaches a model of the household's own activities for Monitor, from the same clips.
+- The same button teaches a model of the household's own activities for Monitor, from the same clips: the
+  video model watches each again, so it has to be there (`./start.sh` fetches it).
   See [below](#activities-taught-for-monitor).
 - `PATCH /clips/{id}` with `{"interval": [2.0, 6.5]}` says which seconds of a clip show the activity, and
   `null` that all of it does. Training uses only those.
@@ -126,10 +127,23 @@ described in `monitor.py` and the main repository's PERCEPTION.md.
 
 Each observation also follows the people in view: a track number, posture and how long it has
 lasted, who they are when their enrolled face or the owner says so, and the room's state. It follows
-the things around them too: `object_tracks` has each with its number and who holds it,
+the things around them too: `object_tracks` has each with its number and who holds it, `others` says which of
+`objects` are of kinds that aren't followed (the rest are only the detector's word until they are followed),
 `relationships` what is between a person and a thing, and each track's `actions` what they are doing,
 the signs it was recognised by and which ways of looking it came from (`source`). `last_action` is the last
 that ended. The main repository's ACTION_RECOGNITION.md and MULTIMODAL_ACTION_RECOGNITION.md describe them.
+
+**The Object Inspector** uses the same connection with `inspect=1`. It is told `inspection` as well: every
+candidate with its names, state and reason, the closer looks, and where the hands are. It keeps no session, and
+isn't told of activities. If a camera is being monitored it is closed with code 4423 instead of taking over, unless
+`takeover=1` is given. It has two options, `skeleton` and `way` (`whole`, `hands` or `both`), and `{"look": true}`
+asks for a closer look now. What the owner judges there is kept as words and numbers, without pictures:
+
+- `GET /inspector/kinds`: everything that can be recognised, and the limits.
+- `GET`, `POST`, `DELETE /inspector/feedback`, `DELETE /inspector/feedback/{id}`: the judgements and their counts.
+- `GET /inspector/feedback/export?format=json|csv`: all of them, as a file.
+
+`MONITOR_DETECTOR=dfine_s` starts the program with the larger detector, about four times as slow as `dfine_n`.
 
 The client may send `{"options": {...}}` at any time, with any of these, and is answered with
 `{"type": "options", ...}`. They last as long as the connection:
