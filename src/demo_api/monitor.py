@@ -66,6 +66,7 @@ from cvpipeline.faces import FaceReader
 from cvpipeline.fusion import Paths
 from cvpipeline.hands import HandReader
 from cvpipeline.interactions import Interactions
+from cvpipeline.judge import Judge
 from cvpipeline.pose import PoseEstimator
 from cvpipeline.room import Doorway, Room, Segment, Update
 from cvpipeline.scene import (
@@ -163,6 +164,7 @@ class Monitor:
         history: History | None = None,
         hands: Callable[[], HandReader] = HandReader,
         video: Callable[[], VideoReader] = VideoReader,
+        judge: Callable[[], Judge] = Judge,
         taught: Callable[[], Activities | None] = lambda: None,
     ):
         """`taught` gives the activities taught at home that are switched on, if any. It is asked
@@ -177,6 +179,7 @@ class Monitor:
         self._problems: dict[str, str] = {}  # why a reader couldn't be loaded, by reader
         self._hands = hands()  # it loads its model when a hand is first near something
         self._video = video()  # and this one when a hand first comes up
+        self._judge = judge()  # and this one when something small is first seen
         self._taught = taught
         self._gallery: dict | None = None  # enrolled faces, read again after a change
         self._names: dict[int, str] | None = None
@@ -409,10 +412,15 @@ class Monitor:
                 # Both optional, and loaded only once there is something for them to look at
                 "hands": _optional(self._hands),
                 "video": _optional(self._video),
+                "judge": _optional(self._judge),
                 "problems": self._problems
                 | {
                     name: reader.problem
-                    for name, reader in (("hands", self._hands), ("video", self._video))
+                    for name, reader in (
+                        ("hands", self._hands),
+                        ("video", self._video),
+                        ("judge", self._judge),
+                    )
                     if reader.problem
                 },
                 # How postures are read: the rules, then the learned model where they can't tell
@@ -444,10 +452,10 @@ class Monitor:
         door = kept.doorway(watch.camera_id) if kept else None
         closer = CloserLook(self._detector)
         if watch.inspecting:
-            watch.doing = Interactions(self._hands, watch.paths, closer)
+            watch.doing = Interactions(self._hands, watch.paths, closer, judge=self._judge)
         else:
             watch.doing = Interactions(
-                self._hands, watch.paths, closer, self._video, self._taught()
+                self._hands, watch.paths, closer, self._video, self._taught(), judge=self._judge
             )
         watch.room = Room(
             session_id,
@@ -671,7 +679,7 @@ def _state(loaded: bool, reader) -> str:
     return "loaded" if reader is not None else "unavailable"
 
 
-def _optional(reader: HandReader | VideoReader) -> str:
+def _optional(reader: HandReader | VideoReader | Judge) -> str:
     return "unavailable" if reader.problem else _state(reader.loaded, reader)
 
 

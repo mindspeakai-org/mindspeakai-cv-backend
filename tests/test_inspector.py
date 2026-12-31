@@ -24,28 +24,42 @@ class Desk:
 
     model, input_size, min_confidence, weak_people = "fake", 512, 0.35, 0.1
     weak_objects = 0.2
+    phone = 0.3
 
     def detect(self, bgr, weak_people=None, weak_objects=None):
         return [
             Detection(0, "person", (100, 20, 220, 230), 0.91),
             Detection(64, "mouse", (20, 100, 60, 125), 0.8),
-            Detection(67, "cell phone", (250, 100, 270, 140), 0.3),
+            Detection(67, "cell phone", (250, 100, 290, 170), self.phone),
         ]
+
+
+class Says:
+    """A second opinion on what small things are, without loading, or fetching, the real one."""
+
+    problem, loaded = None, False
+
+    def __init__(self, **shares):
+        self.given = shares
+
+    def shares(self, image, box):
+        return self.given
 
 
 @pytest.fixture
 def client(tmp_path, monkeypatch):
-    asked = []
+    asked, says = [], Says(phone=0.5, mouse=0.5)
     monkeypatch.setattr(
         app_module,
         "Monitor",
         lambda **more: Monitor(
-            load=Desk, human=lambda: (None, None, {}), video=NoPictures,
+            load=Desk, human=lambda: (None, None, {}), video=NoPictures, judge=lambda: says,
             **more | {"taught": lambda: asked.append(1)},
         ),
     )  # fmt: skip
     with TestClient(create_app(tmp_path)) as client:
         client.asked = asked  # whether activities taught at home were looked for
+        client.says = says
         yield client
 
 
@@ -67,6 +81,26 @@ def test_what_became_of_everything_detected(client):
     told = {c["names"][0][0]: c["state"] for c in inspection["candidates"]}
     assert told == {"mouse": "confirmed", "phone": "unsure"}
     assert {"crops", "hands"} <= inspection.keys()
+
+
+def test_the_second_opinion_counts_and_its_cost_is_told(client, monkeypatch):
+    monkeypatch.setattr(Desk, "phone", 0.9)
+    client.says.given = {"phone": 0.1, "mouse": 0.1, "other": 0.8}
+    with client.websocket_connect(INSPECT) as socket:
+        first, seen = play(socket, 1), play(socket, 12, NOW + 100)
+    assert "object" in {thing["category"] for thing in seen["object_tracks"]}  # not a phone
+    assert "phone" not in {thing["category"] for thing in seen["object_tracks"]}
+    assert first["metrics"]["judge_ms"] >= 0  # in the frames in which it is asked
+
+
+def test_what_the_second_opinion_sees_nothing_in_is_not_shown(client, monkeypatch):
+    monkeypatch.setattr(Desk, "phone", 0.9)
+    client.says.given = {"phone": 0.05, "nothing": 0.95}
+    with client.websocket_connect(INSPECT) as socket:
+        seen = play(socket, 12)
+    [phone] = [c for c in seen["inspection"]["candidates"] if c["names"][0][0] == "phone"]
+    assert phone["state"] == "unsure"
+    assert phone["reason"] == "From near by there is nothing: a hand, clothes or a wall"
 
 
 def test_monitoring_is_not_told_any_of_that(client):

@@ -180,6 +180,7 @@ def test_people_are_followed_live(client):
         "faces": "loaded",
         "hands": "not_loaded",  # nothing here is near a hand
         "video": "not_loaded",  # and none comes up
+        "judge": "not_loaded",  # nor is anything called a phone
         "problems": {},
         "posture": "learned",
     }
