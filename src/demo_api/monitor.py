@@ -83,10 +83,13 @@ from cvpipeline.scene import (
     camera_status,
 )
 from cvpipeline.video_actions import VideoReader
+from cvpipeline.vlm import TieBreaker, safe_crop
+from cvpipeline.zones import Zone, zones_for_box
 from fastapi import WebSocket, WebSocketDisconnect
 
 from .history import Conflict, History, PersonNotFound
 from .live import BAD_FRAME, parse_frame
+from .memory import MemoryStore
 
 log = logging.getLogger(__name__)
 
@@ -129,6 +132,8 @@ class Watch:
     inspecting: bool = False  # the Object Inspector: nothing of it is kept
     way: str = "both"  # and which of WAYS it goes by
     mode: str = "9d"  # "9d" (baseline) or "9e" (probabilistic objects + scene cuts)
+    vlm: bool = False  # on-demand local Ollama tie-breaker for uncertain items/actions
+    last_memory_ms: int = -10_000
 
 
 def chosen_detector() -> str:
@@ -166,12 +171,17 @@ class Monitor:
         video: Callable[[], VideoReader] = VideoReader,
         judge: Callable[[], Judge] = Judge,
         taught: Callable[[], Activities | None] = lambda: None,
+        memory: MemoryStore | None = None,
+        vlm: TieBreaker | None = None,
     ):
         """`taught` gives the activities taught at home that are switched on, if any. It is asked
         at every frame, so what is switched off or deleted isn't used again."""
         self._load = load
         self._load_human = human
         self.history = history
+        self.memory = memory
+        self._vlm = vlm or TieBreaker()
+        self._zones_cache: dict[str, tuple[Zone, ...]] = {}
         self._detector: SceneDetector | None = None
         self._pose: PoseEstimator | None = None
         self._faces: FaceReader | None = None
@@ -243,7 +253,10 @@ class Monitor:
                     watch.camera_id,
                     watch.source,
                     scheduler=DetectorScheduler(mode),
+                    masks=self._camera_zones(watch.camera_id),
                 )
+            else:
+                watch.scene.masks = self._camera_zones(watch.camera_id)
             hints = watch.room.scheduler_hints() if watch.room is not None else None
             observation = watch.scene.observe(image, time_ms, hints=hints)
             if watch.room is None and waited > SLOW_LOAD:
@@ -263,8 +276,13 @@ class Monitor:
             )
             self._save(watch, update)
             view = self._name(update.view, update.records)
+            zones = self._camera_zones(watch.camera_id)
+            self._apply_zones_and_vlm(watch, image, observation, view, zones)
             message = observation.to_dict()
             message["metrics"].update(view.pop("metrics"))
+            message["metrics"]["vlm"] = self._vlm.status()
+            if zones:
+                message["zones"] = [z.to_dict() for z in zones]
             if watch.inspecting:
                 view["inspection"] |= {
                     "way": watch.way,
@@ -325,6 +343,95 @@ class Monitor:
 
     def stop(self) -> None:
         self._video.close()
+        self._vlm.close()
+
+    def zones_changed(self, camera_id: str | None = None) -> None:
+        with self._lock:
+            if camera_id is None:
+                self._zones_cache.clear()
+            else:
+                self._zones_cache.pop(camera_id, None)
+
+    def _camera_zones(self, camera_id: str) -> tuple[Zone, ...]:
+        if self.memory is None:
+            return ()
+        cached = self._zones_cache.get(camera_id)
+        if cached is None:
+            cached = self.memory.zone_objects(camera_id)
+            self._zones_cache[camera_id] = cached
+        return cached
+
+    def _apply_zones_and_vlm(
+        self,
+        watch: Watch,
+        image: np.ndarray,
+        observation: Observation,
+        view: dict,
+        zones: tuple[Zone, ...],
+    ) -> None:
+        frame_size = (observation.frame_width, observation.frame_height)
+        self._vlm.enabled = watch.vlm and not watch.inspecting
+        verdicts = self._vlm.snapshot() if watch.vlm else {}
+        for track in view.get("tracks") or ():
+            bbox = track.get("bbox")
+            if zones and bbox:
+                track["zones"] = zones_for_box(bbox, frame_size, zones, label="person")
+            else:
+                track["zones"] = []
+            if watch.vlm and not watch.inspecting:
+                tkey = f"person:{track.get('track_id')}"
+                if tkey in verdicts:
+                    track["vlm"] = verdicts[tkey]
+                actions = track.get("actions") or ()
+                if bbox and actions:
+                    act = actions[0]
+                    act_kind = str(act.get("kind") or "")
+                    if act_kind in ("drinking", "eating", "hand_to_head", "hand_to_mouth", "hand_at_ear"):
+                        crop = safe_crop(image, bbox, pad_ratio=0.1)
+                        if crop is not None:
+                            self._vlm.submit(tkey, "action", crop, act_kind)
+
+        tracked_items = view.get("object_tracks") or ()
+        for item in tracked_items:
+            bbox = item.get("bbox")
+            label = str(item.get("label") or item.get("category") or "").lower()
+            if zones and bbox:
+                item["zones"] = zones_for_box(bbox, frame_size, zones, label=label)
+            else:
+                item["zones"] = []
+            if watch.vlm and not watch.inspecting and bbox:
+                okey = f"obj:{item.get('id')}"
+                if okey in verdicts:
+                    item["vlm"] = verdicts[okey]
+                side = max(bbox[2] - bbox[0], bbox[3] - bbox[1])
+                conf = float(item.get("confidence", 1.0))
+                uncertain = label in ("cell phone", "unknown object") and (
+                    label == "unknown object" or side < 96 or conf < 0.7
+                )
+                if uncertain:
+                    crop = safe_crop(image, bbox, pad_ratio=0.35)
+                    if crop is not None:
+                        self._vlm.submit(okey, "object", crop, label)
+
+        if (
+            self.memory is not None
+            and not watch.inspecting
+            and tracked_items
+            and observation.timestamp_ms - watch.last_memory_ms >= 3000
+        ):
+            watch.last_memory_ms = observation.timestamp_ms
+            try:
+                self.memory.record_objects(
+                    watch.camera_id,
+                    watch.source,
+                    tracked_items,
+                    frame_size,
+                    observation.timestamp_ms,
+                    zones=zones,
+                    vlm_verdicts=verdicts,
+                )
+            except sqlite3.Error:
+                log.exception("Could not update object memory")
 
     def people_changed(self) -> None:
         """Someone was added, or their face enrolled or removed: read them again.
@@ -442,6 +549,7 @@ class Monitor:
                 "room": {**view["room"], "occupancy": room.occupancy} if view else None,
                 "tracks": view["tracks"] if view else [],
             },
+            "vlm": self._vlm.status(),
         }
 
     # Sessions and their history, under the lock
@@ -600,6 +708,10 @@ async def _serve(socket: WebSocket, monitor: Monitor, watch: Watch) -> tuple[int
                     setattr(watch, option, Paths(**chosen) if option == "paths" else chosen)
                 if "mode" in value and watch.doing is not None:
                     watch.doing.items.probabilistic = watch.mode == "9e"
+                if "vlm" in value:
+                    monitor._vlm.enabled = bool(watch.vlm) and not watch.inspecting
+                    if watch.vlm:
+                        await to_thread.run_sync(monitor._vlm.check_available, True)
                 await socket.send_json({"type": "options", **value})
             elif kind == "look":
                 await to_thread.run_sync(monitor.look, watch)
@@ -670,7 +782,7 @@ def _option(name: str, value, inspecting: bool) -> bool:
             and set(value) == switches
             and all(isinstance(on, bool) for on in value.values())
         )
-    return name in ("skeleton", "diagnosis") and isinstance(value, bool)
+    return name in ("skeleton", "diagnosis", "vlm") and isinstance(value, bool)
 
 
 def _state(loaded: bool, reader) -> str:

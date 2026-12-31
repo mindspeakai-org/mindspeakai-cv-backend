@@ -52,6 +52,7 @@ from .history import Conflict, History, PersonNotFound
 from .household import HouseholdStore, build_household_router
 from .inspector import build_inspector_router
 from .live import points, run_live
+from .memory import MemoryStore
 from .monitor import CAMERA_ID, Monitor, run_monitor
 from .processing import Processor
 from .store import Store, exclusive
@@ -128,6 +129,27 @@ class DoorwayBox(BaseModel):
         return self
 
 
+class NewZone(BaseModel):
+    camera_id: Annotated[str, StringConstraints(pattern=CAMERA)]
+    name: Name
+    kind: Literal["zone", "mask", "doorway"] = "zone"
+    polygon: list[tuple[float, float]] = Field(min_length=3, max_length=20)
+
+
+class MemoryObjectUpdate(BaseModel):
+    label: Name | None = None
+    owner_confirmed: bool | None = None
+    note: Annotated[str, Field(max_length=200)] | None = None
+
+
+class MemoryQuery(BaseModel):
+    question: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)]
+    camera_id: Annotated[str, StringConstraints(pattern=CAMERA)] | None = None
+    source: Literal["camera", "video"] = "camera"
+    hours: Annotated[int, Field(ge=1, le=720)] = 24
+    use_llm: bool = False
+
+
 # The days a summary can be asked for: any day whose start and end are valid times.
 FIRST_DAY, LAST_DAY = date(1970, 1, 2), date(9999, 12, 30)
 
@@ -141,14 +163,16 @@ def create_app(data_dir: Path = config.DATA_DIR, hosted: bool = False) -> FastAP
     processor = Processor(store)
     trainer = Trainer(store, processor, data_dir / "model")
     history = History(store)
+    memory = MemoryStore(store)
     household = HouseholdStore(store, data_dir)
-    monitor = Monitor(history=history, taught=lambda: trainer.taught)
+    monitor = Monitor(history=history, taught=lambda: trainer.taught, memory=memory)
     logging.getLogger().addHandler(diagnostics.errors)  # adding it again changes nothing
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         with exclusive(data_dir):
             history.start()
+            memory.expire()
             household.start()
             processor.start()
             yield
@@ -596,6 +620,68 @@ def create_app(data_dir: Path = config.DATA_DIR, hosted: bool = False) -> FastAP
     @app.delete("/monitor/doorway", status_code=204, dependencies=owner_only)
     def delete_doorway(camera_id: Annotated[str, Query(pattern=CAMERA)]):
         monitor.set_doorway(camera_id, None)
+
+    # Room zones, exclusion masks, persistent object memory, and grounded queries.
+
+    @app.get("/monitor/zones", dependencies=owner_only)
+    def list_zones(camera_id: Annotated[str | None, Query(pattern=CAMERA)] = None):
+        return memory.list_zones(camera_id)
+
+    @app.post("/monitor/zones", status_code=201, dependencies=owner_only)
+    def create_zone(body: NewZone):
+        try:
+            created = memory.add_zone(body.camera_id, body.name, body.kind, body.polygon)
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+        monitor.zones_changed(body.camera_id)
+        return created
+
+    @app.delete("/monitor/zones/{zone_id}", status_code=204, dependencies=owner_only)
+    def remove_zone(zone_id: RecordId):
+        if not memory.delete_zone(zone_id):
+            raise HTTPException(404, "Zone not found")
+        monitor.zones_changed()
+
+    @app.get("/monitor/memory/objects", dependencies=owner_only)
+    def list_memory_objects(
+        camera_id: Annotated[str | None, Query(pattern=CAMERA)] = None,
+        source: Literal["camera", "video"] | None = None,
+        limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    ):
+        return memory.list_objects(camera_id=camera_id, source=source, limit=limit)
+
+    @app.patch("/monitor/memory/objects/{object_id}", dependencies=owner_only)
+    def patch_memory_object(object_id: RecordId, body: MemoryObjectUpdate):
+        updated = memory.update_object(
+            object_id,
+            label=body.label,
+            owner_confirmed=body.owner_confirmed,
+            note=body.note,
+        )
+        if updated is None:
+            raise HTTPException(404, "Remembered object not found")
+        return updated
+
+    @app.delete("/monitor/memory/objects/{object_id}", status_code=204, dependencies=owner_only)
+    def delete_memory_object(object_id: RecordId):
+        if not memory.delete_object(object_id):
+            raise HTTPException(404, "Remembered object not found")
+
+    @app.post("/monitor/memory/query", dependencies=owner_only)
+    def query_memory(body: MemoryQuery):
+        summarizer = monitor._vlm.client.summarize_facts if body.use_llm else None
+        return memory.query(
+            body.question,
+            camera_id=body.camera_id,
+            source=body.source,
+            hours=body.hours,
+            summarize=summarizer,
+        )
+
+    @app.get("/monitor/vlm", dependencies=owner_only)
+    def vlm_status():
+        available = monitor._vlm.check_available(force=True)
+        return monitor._vlm.status() | {"available": available}
 
     @app.websocket("/monitor")
     async def watch(socket: WebSocket):
