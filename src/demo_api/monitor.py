@@ -190,7 +190,7 @@ class Monitor:
             clip_client = CLIPTieBreakerClient()
             self._vlm = TieBreaker(
                 clip_client if clip_client.available() else OpenCVTieBreakerClient(),
-                cooldown_s=6.0,
+                cooldown_s=10.0,
                 ttl_s=20.0,
             )
         self._summarizer = LocalVLMClient()  # text-only Ollama qwen2.5:3b for Ask Memory
@@ -385,6 +385,9 @@ class Monitor:
         frame_size = (observation.frame_width, observation.frame_height)
         self._vlm.enabled = watch.vlm and not watch.inspecting
         verdicts = self._vlm.snapshot() if watch.vlm else {}
+        # Throttle optional CLIP checks when CPU FPS is very low so tracking stays responsive.
+        fps_now = observation.processing_fps
+        allow_vlm_submit = watch.vlm and not watch.inspecting and (fps_now is None or fps_now >= 1.5)
         for track in view.get("tracks") or ():
             bbox = track.get("bbox")
             if zones and bbox:
@@ -395,6 +398,11 @@ class Monitor:
                 tkey = f"person:{track.get('track_id')}"
                 if tkey in verdicts:
                     track["vlm"] = verdicts[tkey]
+                # Keypoint-agnostic head/upper-body proposal so CLIP discovers non-COCO items
+                # (headphones, comb, glasses, hairbrush) without waiting for a COCO box.
+                hkey = f"head:{track.get('track_id')}"
+                if hkey in verdicts:
+                    track["clip_head"] = verdicts[hkey]
                 actions = track.get("actions") or ()
                 # Detect hand-to-hand exchange ("transferring") for the same object category.
                 tid = track.get("track_id")
@@ -428,21 +436,28 @@ class Monitor:
                                 track["actions"] = [transfer, *actions]
                         watch.last_held[tid] = (act_cat, act_hand, observation.timestamp_ms)
                         break
-                if bbox and actions and not self._vlm.client.model.startswith("opencv:"):
-                    act = actions[0]
-                    act_kind = str(act.get("kind") or "")
-                    if act_kind in (
-                        "drinking",
-                        "eating",
-                        "hand_to_head",
-                        "hand_to_mouth",
-                        "hand_at_ear",
-                        "using_phone",
-                        "holding",
-                    ):
-                        crop = safe_crop(image, bbox, pad_ratio=0.1)
-                        if crop is not None:
-                            self._vlm.submit(tkey, "action", crop, act_kind)
+                if allow_vlm_submit and bbox and not self._vlm.client.model.startswith("opencv:"):
+                    if actions:
+                        act = actions[0]
+                        act_kind = str(act.get("kind") or "")
+                        if act_kind in (
+                            "drinking",
+                            "eating",
+                            "hand_to_head",
+                            "hand_to_mouth",
+                            "hand_at_ear",
+                            "using_phone",
+                            "holding",
+                        ):
+                            crop = safe_crop(image, bbox, pad_ratio=0.1)
+                            if crop is not None:
+                                self._vlm.submit(tkey, "action", crop, act_kind)
+                    else:
+                        x1, y1, x2, y2 = bbox
+                        head_box = (x1, y1, x2, y1 + max(40.0, (y2 - y1) * 0.4))
+                        head_crop = safe_crop(image, head_box, pad_ratio=0.08)
+                        if head_crop is not None:
+                            self._vlm.submit(hkey, "object", head_crop, "object")
 
         tracked_items = view.get("object_tracks") or ()
         for item in tracked_items:
@@ -469,7 +484,7 @@ class Monitor:
                 uncertain = label in ("cell phone", "phone", "book", "unknown object", "object") and (
                     label in ("unknown object", "object") or side < 140 or conf < 0.85
                 )
-                if uncertain:
+                if allow_vlm_submit and uncertain:
                     crop = safe_crop(image, bbox, pad_ratio=0.35)
                     if crop is not None:
                         self._vlm.submit(okey, "object", crop, label)
