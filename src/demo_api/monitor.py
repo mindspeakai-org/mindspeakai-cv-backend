@@ -392,10 +392,18 @@ class Monitor:
                 if tkey in verdicts:
                     track["vlm"] = verdicts[tkey]
                 actions = track.get("actions") or ()
-                if bbox and actions and not self._vlm.client.model.startswith(("opencv:", "clip:")):
+                if bbox and actions and not self._vlm.client.model.startswith("opencv:"):
                     act = actions[0]
                     act_kind = str(act.get("kind") or "")
-                    if act_kind in ("drinking", "eating", "hand_to_head", "hand_to_mouth", "hand_at_ear"):
+                    if act_kind in (
+                        "drinking",
+                        "eating",
+                        "hand_to_head",
+                        "hand_to_mouth",
+                        "hand_at_ear",
+                        "using_phone",
+                        "holding",
+                    ):
                         crop = safe_crop(image, bbox, pad_ratio=0.1)
                         if crop is not None:
                             self._vlm.submit(tkey, "action", crop, act_kind)
@@ -410,12 +418,20 @@ class Monitor:
                 item["zones"] = []
             if watch.vlm and not watch.inspecting and bbox:
                 okey = f"obj:{item.get('id')}"
-                if okey in verdicts:
-                    item["vlm"] = verdicts[okey]
+                verdict = verdicts.get(okey)
+                if verdict is not None:
+                    item["vlm"] = verdict
+                    if verdict.get("verdict") in ("relabel", "reject"):
+                        item.setdefault("raw_label", label)
+                        item["label"] = verdict["label"]
+                        if watch.doing is not None and item.get("id"):
+                            watch.doing.apply_opinion(
+                                str(item["id"]), str(verdict["verdict"]), str(verdict["label"])
+                            )
                 side = max(bbox[2] - bbox[0], bbox[3] - bbox[1])
                 conf = float(item.get("confidence", 1.0))
-                uncertain = label in ("cell phone", "unknown object") and (
-                    label == "unknown object" or side < 96 or conf < 0.7
+                uncertain = label in ("cell phone", "phone", "unknown object", "object") and (
+                    label in ("unknown object", "object") or side < 128 or conf < 0.85
                 )
                 if uncertain:
                     crop = safe_crop(image, bbox, pad_ratio=0.35)
