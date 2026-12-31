@@ -194,10 +194,17 @@ class MemoryStore:
         at_ms: int,
         zones: Sequence[Zone] = (),
         vlm_verdicts: dict[str, dict] | None = None,
+        session_id: str | None = None,
     ) -> None:
-        """Upsert observed objects into `object_memory` with their current room zone."""
+        """Upsert observed objects into `object_memory` with their current room zone.
+
+        Clips boxes to the frame and reuses an existing row for the same `(session_id, obj_id)`
+        or same `(label, zone)` / overlapping box, so carrying one book across a room updates one
+        memory entry instead of creating duplicates.
+        """
         if not items or source not in ("camera", "video"):
             return
+        fw, fh = frame_size
         vlm_verdicts = vlm_verdicts or {}
         zone_by_name = {z.name: z.id for z in zones if z.kind != "mask"}
         now = _now_ms()
@@ -211,21 +218,27 @@ class MemoryStore:
             ]
             for item in items:
                 label = str(item.get("label") or item.get("category") or "").strip().lower()
-                bbox = item.get("bbox")
-                if not label or label in ("unknown object", "unknown") or not bbox or len(bbox) != 4:
+                raw_bbox = item.get("bbox")
+                if not label or label in ("unknown object", "unknown", "object") or not raw_bbox or len(raw_bbox) != 4:
+                    continue
+                bbox = _clip_bbox(raw_bbox, fw, fh)
+                if bbox is None:
                     continue
                 matched_zones = zones_for_box(bbox, frame_size, zones, label=label)
                 zone_name = matched_zones[0] if matched_zones else None
                 zone_id = zone_by_name.get(zone_name) if zone_name else None
-                track_key = f"obj:{item.get('id')}" if item.get("id") is not None else ""
+                obj_id = str(item.get("id") or "")
+                session_tag = f"sid:{session_id}:{obj_id}" if session_id and obj_id else ""
+                track_key = f"obj:{obj_id}" if obj_id else ""
                 vlm_info = vlm_verdicts.get(track_key) or item.get("vlm")
                 vlm_label = (
                     str(vlm_info.get("label")).strip().lower()
                     if isinstance(vlm_info, dict) and vlm_info.get("label")
                     else None
                 )
-                match = _find_match(existing, label, zone_id, bbox)
+                match = _find_match(existing, label, zone_id, bbox, session_tag)
                 if match is not None:
+                    new_note = match["note"] or session_tag
                     db.execute(
                         """
                         UPDATE object_memory
@@ -235,22 +248,25 @@ class MemoryStore:
                             seen_count = seen_count + 1,
                             zone_id = COALESCE(?, zone_id),
                             zone_name = COALESCE(?, zone_name),
-                            vlm_label = COALESCE(?, vlm_label)
+                            vlm_label = COALESCE(?, vlm_label),
+                            note = ?
                         WHERE id = ?
                         """,
                         (
-                            json.dumps([round(float(x), 1) for x in bbox]),
+                            json.dumps(bbox),
                             at_ms,
                             now,
                             zone_id,
                             zone_name,
                             vlm_label,
+                            new_note,
                             match["id"],
                         ),
                     )
-                    match["last_bbox"] = list(bbox)
+                    match["last_bbox"] = bbox
                     match["last_seen_at"] = max(match["last_seen_at"], at_ms)
                     match["seen_count"] += 1
+                    match["note"] = new_note
                     if zone_id is not None:
                         match["zone_id"] = zone_id
                         match["zone_name"] = zone_name
@@ -264,13 +280,13 @@ class MemoryStore:
                         "vlm_label": vlm_label,
                         "zone_id": zone_id,
                         "zone_name": zone_name,
-                        "last_bbox": [round(float(x), 1) for x in bbox],
+                        "last_bbox": bbox,
                         "first_seen_at": at_ms,
                         "last_seen_at": at_ms,
                         "saved_at": now,
                         "seen_count": 1,
                         "owner_confirmed": False,
-                        "note": "",
+                        "note": session_tag,
                     }
                     db.execute(
                         """
@@ -278,7 +294,7 @@ class MemoryStore:
                             id, camera_id, source, label, vlm_label, zone_id, zone_name,
                             last_bbox_json, first_seen_at, last_seen_at, saved_at,
                             seen_count, owner_confirmed, note
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '')
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
                         """,
                         (
                             mem_id,
@@ -288,11 +304,12 @@ class MemoryStore:
                             vlm_label,
                             zone_id,
                             zone_name,
-                            json.dumps(row["last_bbox"]),
+                            json.dumps(bbox),
                             at_ms,
                             at_ms,
                             now,
                             1,
+                            session_tag,
                         ),
                     )
                     existing.append(row)
@@ -540,7 +557,32 @@ def _memory_row(row) -> dict:
     }
 
 
-def _find_match(existing: list[dict], label: str, zone_id: str | None, bbox: Sequence[float]) -> dict | None:
+def _clip_bbox(bbox: Sequence[float], fw: int, fh: int) -> list[float] | None:
+    """Clip bbox to frame bounds; return None if degenerate or mostly off-screen."""
+    x1, y1, x2, y2 = (float(v) for v in bbox)
+    cx1, cy1 = max(0.0, min(float(fw), x1)), max(0.0, min(float(fh), y1))
+    cx2, cy2 = max(0.0, min(float(fw), x2)), max(0.0, min(float(fh), y2))
+    if cx2 - cx1 < 12.0 or cy2 - cy1 < 12.0:
+        return None
+    orig_area = max((x2 - x1) * (y2 - y1), 1.0)
+    if ((cx2 - cx1) * (cy2 - cy1)) / orig_area < 0.3:
+        return None
+    return [round(cx1, 1), round(cy1, 1), round(cx2, 1), round(cy2, 1)]
+
+
+def _find_match(
+    existing: list[dict],
+    label: str,
+    zone_id: str | None,
+    bbox: Sequence[float],
+    session_tag: str = "",
+) -> dict | None:
+    # 1. Same tracked object in this session (even if carried across the whole frame!).
+    if session_tag:
+        for row in existing:
+            if row["label"] == label and row["note"] == session_tag:
+                return row
+    # 2. Overlapping box of the same label.
     best = None
     best_iou = 0.0
     for row in existing:
@@ -552,9 +594,15 @@ def _find_match(existing: list[dict], label: str, zone_id: str | None, bbox: Seq
             best_iou = score
     if best is not None:
         return best
+    # 3. Same label in the same zone (or recent unzoned item in the same session prefix).
     if zone_id is not None:
         for row in existing:
             if row["label"] == label and row["zone_id"] == zone_id:
+                return row
+    if session_tag:
+        prefix = session_tag.rsplit(":", 1)[0] + ":"
+        for row in existing:
+            if row["label"] == label and row["note"].startswith(prefix):
                 return row
     return None
 

@@ -97,3 +97,38 @@ def test_memory_query_uses_optional_summarizer_and_falls_back(tmp_path):
     res2 = memory.query("Where is my bottle?", camera_id="cam1", source="camera", summarize=boom)
     assert res2["used_llm"] is False
     assert "kitchen" in res2["answer"]
+
+
+def test_moving_book_in_same_session_stays_one_memory_entry_and_clips_offscreen(tmp_path):
+    _, _, memory = _setup(tmp_path)
+    # Carried across the frame in the same session: should stay ONE row, not two!
+    memory.record_objects(
+        "cam1",
+        "camera",
+        [{"id": "book_01", "label": "book", "bbox": [100, 100, 220, 260]}],
+        (1280, 720),
+        1000,
+        session_id="sess1",
+    )
+    memory.record_objects(
+        "cam1",
+        "camera",
+        [{"id": "book_02", "label": "book", "bbox": [800, 300, 960, 480]}],
+        (1280, 720),
+        4000,
+        session_id="sess1",
+    )
+    # Mostly offscreen box (e.g. y=-80..20) should be ignored.
+    memory.record_objects(
+        "cam1",
+        "camera",
+        [{"id": "book_03", "label": "book", "bbox": [300, -120, 420, 15]}],
+        (1280, 720),
+        5000,
+        session_id="sess1",
+    )
+    items = memory.list_objects("cam1", "camera")
+    assert len(items) == 1
+    assert items[0]["label"] == "book"
+    assert items[0]["seen_count"] == 2
+    assert items[0]["last_bbox"][1] >= 0.0

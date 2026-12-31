@@ -136,6 +136,8 @@ class Watch:
     mode: str = "9d"  # "9d" (baseline) or "9e" (probabilistic objects + scene cuts)
     vlm: bool = True  # on-demand local CLIP/OpenCV tie-breaker (on by default)
     last_memory_ms: int = -10_000
+    # Tracks last held `(category, hand, at_ms)` per track_id to detect hand-to-hand exchanges.
+    last_held: dict = field(default_factory=dict)
 
 
 def chosen_detector() -> str:
@@ -187,7 +189,9 @@ class Monitor:
         else:
             clip_client = CLIPTieBreakerClient()
             self._vlm = TieBreaker(
-                clip_client if clip_client.available() else OpenCVTieBreakerClient()
+                clip_client if clip_client.available() else OpenCVTieBreakerClient(),
+                cooldown_s=6.0,
+                ttl_s=20.0,
             )
         self._summarizer = LocalVLMClient()  # text-only Ollama qwen2.5:3b for Ask Memory
         self._zones_cache: dict[str, tuple[Zone, ...]] = {}
@@ -392,6 +396,38 @@ class Monitor:
                 if tkey in verdicts:
                     track["vlm"] = verdicts[tkey]
                 actions = track.get("actions") or ()
+                # Detect hand-to-hand exchange ("transferring") for the same object category.
+                tid = track.get("track_id")
+                for act in actions:
+                    act_kind = str(act.get("kind") or "")
+                    act_cat = str(act.get("category") or "").lower()
+                    act_hand = act.get("hand")
+                    if act_kind in ("holding", "carrying") and act_cat and act_hand in ("left", "right"):
+                        prev = watch.last_held.get(tid)
+                        if (
+                            prev is not None
+                            and prev[0] == act_cat
+                            and prev[1] != act_hand
+                            and 0 <= observation.timestamp_ms - prev[2] <= 3500
+                        ):
+                            transfer = {
+                                "id": f"transfer_{tid}_{observation.timestamp_ms}",
+                                "kind": "transferring",
+                                "object": act.get("object"),
+                                "category": act_cat,
+                                "hand": "both",
+                                "since": prev[2],
+                                "seconds": round((observation.timestamp_ms - prev[2]) / 1000.0, 1),
+                                "quality": "fair",
+                                "signs": [
+                                    [f"Moved {act_cat} from {prev[1]} hand to {act_hand} hand", True]
+                                ],
+                                "source": "transfer",
+                            }
+                            if not any(a.get("kind") == "transferring" for a in actions):
+                                track["actions"] = [transfer, *actions]
+                        watch.last_held[tid] = (act_cat, act_hand, observation.timestamp_ms)
+                        break
                 if bbox and actions and not self._vlm.client.model.startswith("opencv:"):
                     act = actions[0]
                     act_kind = str(act.get("kind") or "")
@@ -430,8 +466,8 @@ class Monitor:
                             )
                 side = max(bbox[2] - bbox[0], bbox[3] - bbox[1])
                 conf = float(item.get("confidence", 1.0))
-                uncertain = label in ("cell phone", "phone", "unknown object", "object") and (
-                    label in ("unknown object", "object") or side < 128 or conf < 0.85
+                uncertain = label in ("cell phone", "phone", "book", "unknown object", "object") and (
+                    label in ("unknown object", "object") or side < 140 or conf < 0.85
                 )
                 if uncertain:
                     crop = safe_crop(image, bbox, pad_ratio=0.35)
@@ -454,6 +490,7 @@ class Monitor:
                     observation.timestamp_ms,
                     zones=zones,
                     vlm_verdicts=verdicts,
+                    session_id=watch.session["id"] if watch.session else None,
                 )
             except sqlite3.Error:
                 log.exception("Could not update object memory")
