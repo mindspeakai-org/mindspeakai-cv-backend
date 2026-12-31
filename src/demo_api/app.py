@@ -669,7 +669,7 @@ def create_app(data_dir: Path = config.DATA_DIR, hosted: bool = False) -> FastAP
 
     @app.post("/monitor/memory/query", dependencies=owner_only)
     def query_memory(body: MemoryQuery):
-        summarizer = monitor._vlm.client.summarize_facts if body.use_llm else None
+        summarizer = monitor._summarizer.summarize_facts if body.use_llm else None
         return memory.query(
             body.question,
             camera_id=body.camera_id,
