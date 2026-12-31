@@ -134,7 +134,7 @@ class Watch:
     inspecting: bool = False  # the Object Inspector: nothing of it is kept
     way: str = "both"  # and which of WAYS it goes by
     mode: str = "9d"  # "9d" (baseline) or "9e" (probabilistic objects + scene cuts)
-    vlm: bool = False  # on-demand local Ollama tie-breaker for uncertain items/actions
+    vlm: bool = True  # on-demand local CLIP/OpenCV tie-breaker (on by default)
     last_memory_ms: int = -10_000
 
 
