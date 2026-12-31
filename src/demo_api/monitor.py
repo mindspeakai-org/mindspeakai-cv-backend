@@ -82,6 +82,7 @@ from cvpipeline.scene import (
     SceneDetector,
     camera_status,
 )
+from cvpipeline.clip_tiebreaker import CLIPTieBreakerClient
 from cvpipeline.cv_tiebreaker import OpenCVTieBreakerClient
 from cvpipeline.video_actions import VideoReader
 from cvpipeline.vlm import LocalVLMClient, TieBreaker, safe_crop
@@ -181,7 +182,13 @@ class Monitor:
         self._load_human = human
         self.history = history
         self.memory = memory
-        self._vlm = vlm or TieBreaker(OpenCVTieBreakerClient())
+        if vlm is not None:
+            self._vlm = vlm
+        else:
+            clip_client = CLIPTieBreakerClient()
+            self._vlm = TieBreaker(
+                clip_client if clip_client.available() else OpenCVTieBreakerClient()
+            )
         self._summarizer = LocalVLMClient()  # text-only Ollama qwen2.5:3b for Ask Memory
         self._zones_cache: dict[str, tuple[Zone, ...]] = {}
         self._detector: SceneDetector | None = None
@@ -385,7 +392,7 @@ class Monitor:
                 if tkey in verdicts:
                     track["vlm"] = verdicts[tkey]
                 actions = track.get("actions") or ()
-                if bbox and actions and not self._vlm.client.model.startswith("opencv:"):
+                if bbox and actions and not self._vlm.client.model.startswith(("opencv:", "clip:")):
                     act = actions[0]
                     act_kind = str(act.get("kind") or "")
                     if act_kind in ("drinking", "eating", "hand_to_head", "hand_to_mouth", "hand_at_ear"):
